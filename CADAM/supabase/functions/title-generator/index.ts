@@ -100,6 +100,9 @@ Deno.serve(async (req) => {
     apiKey: Deno.env.get('ANTHROPIC_API_KEY') ?? '',
   });
 
+  let title = 'New Conversation';
+  let usedProvider = 'anthropic';
+
   const openai = new OpenAI({
     apiKey: Deno.env.get('OPENROUTER_API_KEY') ?? '',
     baseURL: 'https://openrouter.ai/api/v1', // OpenRouter 的兼容地址
@@ -107,6 +110,7 @@ Deno.serve(async (req) => {
 
   try {
     // Configure Claude API call
+    console.log('Attempting to generate title with Anthropic...');
     const response = await anthropic.messages.create({
       model: 'claude-3-haiku-20240307',
       max_tokens: 100,
@@ -115,7 +119,7 @@ Deno.serve(async (req) => {
     });
 
     // Extract title from response
-    let title = 'New Conversation';
+    title = 'New Conversation';
     if (Array.isArray(response.content) && response.content.length > 0) {
       const lastContent = response.content[response.content.length - 1];
       if (lastContent.type === 'text') {
@@ -141,19 +145,52 @@ Deno.serve(async (req) => {
     });
   } catch (error) {
     console.error('Error calling Claude:', error);
+    usedProvider = 'openrouter';
+    // Fallback to OpenAI if Claude fails
+    try {
+      console.log('Attempting to generate title with OpenAI as fallback...');
+      const openRouterResponse = await openai.chat.completions.create({
+        model: 'anthropic/claude-3-haiku',
+        max_tokens: 100,
+        messages: [userMessage],
+      });
+      
+      if (openRouterResponse.choices && openRouterResponse.choices.length > 0) {
+        title = openRouterResponse.choices[0].message.content || title;
+      }
+    } catch (fallbackError) {
+      console.error('Error calling OpenRouter:', fallbackError);
+    }
+    
 
     // Fallback to basic title generation
-    const fallbackTitle = 'New Conversation';
+    // const fallbackTitle = 'New Conversation';
 
-    return new Response(
-      JSON.stringify({
-        title: fallbackTitle,
-        error: error instanceof Error ? error.message : 'Unknown error',
-      }),
-      {
-        status: 200, // Still return 200 with a fallback title
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-      },
-    );
+    // return new Response(
+    //   JSON.stringify({
+    //     title: fallbackTitle,
+    //     error: error instanceof Error ? error.message : 'Unknown error',
+    //   }),
+    //   {
+    //     status: 200, // Still return 200 with a fallback title
+    //     headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+    //   },
+    // );
+
   }
+if (title.length > 255) {
+    title = title.substring(0, 252) + '...';
+  }
+
+if (
+    title.toLowerCase().includes('sorry') ||
+    title.toLowerCase().includes('apologize')
+    ) {
+    title = 'New Conversation';
+    }
+
+  return new Response(JSON.stringify({ title, provider: usedProvider }), {
+    status: 200,
+    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+  });
 });

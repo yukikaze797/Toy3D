@@ -272,6 +272,7 @@ export const PARAMETRIC_MODELS: ModelConfig[] = [
     supportsThinking: true,
     supportsVision: true,
   },
+  
 ];
 
 export const CREATIVE_MODELS: ModelConfig[] = [

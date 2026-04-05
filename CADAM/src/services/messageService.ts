@@ -532,6 +532,7 @@ export function useParametricChatMutation({
         await insertMessageAsync({
           role: 'assistant',
           content: {
+            model,
             text: 'An error occurred while processing your request.',
           },
           parent_message_id: messageId,
