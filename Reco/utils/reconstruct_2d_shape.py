@@ -289,4 +289,113 @@ def reconstruct_2d_contours_improved(lines_2d, tolerance=1e-6, min_area=1e-6):
     ✅ 直接使用安全的合并算法
     """
     return merge_lines_into_polygons_safe(lines_2d, tolerance)
+def reconstruct_2d_contours_final(lines_2d, tolerance=1e-6, min_area=1e-6):
+    """
+    最终版本的轮廓重建 - 结合了安全合并和高级连接逻辑
+    """
+    # 先尝试安全合并
+    if not lines_2d:
+        return {'polygons': [], 'lines': []}
+
+    # 清理无效线段
+    valid_lines = []
+    for line in lines_2d:
+        if (line is not None and 
+            not line.is_empty and 
+            hasattr(line, 'length') and
+            line.length > tolerance and 
+            len(list(line.coords)) >= 2):
+            # 额外验证：确保坐标都是数字
+            coords = list(line.coords)
+            if all(isinstance(x, (int, float)) and isinstance(y, (int, float)) for x, y in coords):
+                valid_lines.append(line)
+
+    if not valid_lines:
+        return {'polygons': [], 'lines': []}
+
+    try:
+        from shapely.ops import linemerge, polygonize
+        
+        # 安全调用 linemerge
+        merged = linemerge(valid_lines)
+        
+        if merged is None or merged.is_empty:
+            return {'polygons': [], 'lines': valid_lines}
+        
+        # 确保 merged 是有效的几何对象列表
+        geometries_for_polygonize = []
+        if hasattr(merged, 'geoms'):
+            geometries_for_polygonize = [g for g in merged.geoms 
+                                       if g is not None and not g.is_empty]
+        elif hasattr(merged, 'is_empty') and not merged.is_empty:
+            geometries_for_polygonize = [merged]
+        else:
+            return {'polygons': [], 'lines': valid_lines}
+        
+        # 安全调用 polygonize
+        if geometries_for_polygonize:
+            polygons = list(polygonize(geometries_for_polygonize))
+            # 过滤无效多边形
+            polygons = [p for p in polygons if p.is_valid and p.area > min_area]
+        else:
+            polygons = []
+        
+        # 提取剩余线段
+        remaining_lines = []
+        if hasattr(merged, 'geoms'):
+            for geom in merged.geoms:
+                if (geom is not None and 
+                    not geom.is_empty and 
+                    isinstance(geom, LineString) and 
+                    not geom.is_closed):
+                    remaining_lines.append(geom)
+        elif (merged is not None and 
+              not merged.is_empty and 
+              isinstance(merged, LineString) and 
+              not merged.is_closed):
+            remaining_lines.append(merged)
+
+        # 排序多边形
+        polygons.sort(key=lambda p: p.area, reverse=True)
+        
+        return {'polygons': polygons, 'lines': remaining_lines}
+
+    except Exception as e:
+        print(f"[警告] 重建失败: {e}")
+        return {'polygons': [], 'lines': valid_lines}
+def project_lines_to_2d_with_basis(lines_3d, plane_normal, plane_origin,return_basis=False):
+    """
+    将3D线段投影到2D切片平面，使用正确的基底
+    """
+    # 构建切片平面的正交基
+    n = plane_normal / np.linalg.norm(plane_normal)
+    if abs(n[2]) < 0.9:
+        u = np.cross(n, [0, 0, 1])
+    else:
+        u = np.cross(n, [1, 0, 0])
+    u = u / np.linalg.norm(u)
+    v = np.cross(n, u)
+    v = v / np.linalg.norm(v)
     
+    projected_lines_2d = []
+    for line_3d in lines_3d:
+        coords_3d = list(line_3d.coords)
+        coords_2d = []
+        
+        for p3d in coords_3d:
+            rel_pos = np.array(p3d) - plane_origin
+            u_coord = np.dot(rel_pos, u)
+            v_coord = np.dot(rel_pos, v)
+            coords_2d.append((u_coord, v_coord))
+        
+        if len(coords_2d) >= 2:
+            try:
+                line_2d = LineString(coords_2d)
+                if not line_2d.is_empty and line_2d.length > 1e-10:
+                    projected_lines_2d.append(line_2d)
+            except:
+                continue
+    if return_basis:
+        return projected_lines_2d,u,v,n
+    else:
+        return projected_lines_2d
