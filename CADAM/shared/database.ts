@@ -470,7 +470,7 @@ export type Database = {
       };
     };
     Enums: {
-      'conversation-type': 'parametric' | 'creative';
+      'conversation-type': 'parametric' | 'creative'| 'modify';
       'generation-status': 'pending' | 'success' | 'failure';
       mesh_file_type: 'glb' | 'stl' | 'obj' | 'fbx';
       mesh_model_type: 'quality' | 'fast';
@@ -618,7 +618,7 @@ export type CompositeTypes<
 export const Constants = {
   public: {
     Enums: {
-      'conversation-type': ['parametric', 'creative'],
+      'conversation-type': ['parametric', 'creative','modify'],
       'generation-status': ['pending', 'success', 'failure'],
       mesh_file_type: ['glb', 'stl', 'obj', 'fbx'],
       mesh_model_type: ['quality', 'fast'],

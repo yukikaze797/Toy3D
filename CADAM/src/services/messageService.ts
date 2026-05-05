@@ -640,6 +640,12 @@ export function useSendContentMutation({
           messageId: userMessage.id,
           conversationId: conversation.id,
         });
+      }else if(conversation.type === 'modify'){
+        await sendToParametricChat({
+          model: content.model ?? conversation.settings?.model ?? 'fast',
+          messageId: userMessage.id,
+          conversationId: conversation.id,
+        });
       } else {
         await sendToParametricChat({
           model: content.model ?? conversation.settings?.model ?? 'fast',

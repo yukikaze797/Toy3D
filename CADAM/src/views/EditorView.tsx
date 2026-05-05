@@ -5,6 +5,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { Loader2 } from 'lucide-react';
 import { CreativeEditorView } from './CreativeEditorView';
 import { ParametricEditorView } from './ParametricEditorView';
+import { ModifyEditorView } from './ModifyEditorView';
 import { ConversationContext } from '@/contexts/ConversationContext';
 import { Conversation, Message } from '@shared/types';
 import { MessageItem } from '../types/misc.ts';
@@ -130,6 +131,8 @@ export default function EditorView() {
         >
           {conversation.type === 'creative' ? (
             <CreativeEditorView />
+          ) : conversation.type === 'modify' ? (
+            <ModifyEditorView />
           ) : (
             <ParametricEditorView />
           )}

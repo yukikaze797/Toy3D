@@ -25,15 +25,17 @@ export function PromptView() {
   const { isSidebarOpen } = useOutletContext<{ isSidebarOpen: boolean }>();
   const queryClient = useQueryClient();
 
-  const [type, setType] = useState<'parametric' | 'creative'>('parametric');
+  const [type, setType] = useState<'parametric' | 'creative'| 'modify'>('parametric');
 
   const [model, setModel] = useState<Model>('google/gemini-3.1-pro-preview');
 
-  const handleTypeChange = (newType: 'parametric' | 'creative') => {
+  const handleTypeChange = (newType: 'parametric' | 'creative'| 'modify') => {
     setType(newType);
     // Reset model to the default for the new type
     if (newType === 'creative') {
       setModel('quality');
+    } else if (newType === 'modify') {
+      setModel('google/gemini-3.1-pro-preview'); // 使用 parametric 的默认模型
     } else {
       setModel('google/gemini-3.1-pro-preview');
     }

@@ -17,6 +17,8 @@ import {
   Wand2,
   Box,
   X,
+  Folder,
+  Edit3
 } from 'lucide-react';
 import { cn, CREATIVE_MODELS, PARAMETRIC_MODELS } from '@/lib/utils';
 import { Content, CreativeModel, MeshFileType, Model } from '@shared/types';
@@ -60,9 +62,9 @@ import {
 } from '@/utils/meshUtils';
 import { useMeshFiles } from '@/contexts/MeshFilesContext';
 import { AnimatePresence, motion } from 'framer-motion';
-
+import { STLLoadIcon } from '@/components/icons/CompanyIcons';
 interface TextAreaChatProps {
-  type: 'parametric' | 'creative';
+  type: 'parametric' | 'creative'| 'modify';
   onSubmit: (content: Content) => void;
   onFocus?: () => void;
   isLoading?: boolean;
@@ -73,7 +75,7 @@ interface TextAreaChatProps {
   setModel: (model: Model) => void;
   showPromptGenerator?: boolean;
   showFullLabels?: boolean; // Controls whether to show full text labels on buttons
-  onTypeChange?: (type: 'parametric' | 'creative') => void;
+  onTypeChange?: (type: 'parametric' | 'creative'| 'modify') => void;
   conversation: {
     id: string;
     user_id: string;
@@ -449,7 +451,7 @@ const getMeshFileType = (filename: string): MeshFileType => {
 
 const isSupportedMeshFile = (
   filename: string,
-  type: 'creative' | 'parametric',
+  type: 'creative' | 'parametric'|'modify',
 ): boolean => {
   const lowerFilename = filename.toLowerCase();
   if (type === 'creative') {
@@ -490,7 +492,46 @@ function TextAreaChat({
   const { session } = useAuth();
   const { images, mesh, setImages, setMesh } = useItemSelection();
   const meshFiles = useMeshFiles();
+  const stlFileInputRef = useRef<HTMLInputElement>(null);
 
+// Handler for STL file upload
+  const handleSTLUpload = () => {
+    stlFileInputRef.current?.click();
+  };
+
+  const handleSTLFileChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const selectedFiles = event.target.files;
+    console.log('🔴 handleSTLFileChange called');
+    console.log('🔴 selectedFiles:', selectedFiles);
+    if (selectedFiles && selectedFiles.length > 0) {
+      const stlFiles = Array.from(selectedFiles).filter(
+        file => file.name.toLowerCase().endsWith('.stl')
+      );
+      console.log('🔴 stlFiles:', stlFiles);
+      console.log('🔴 current type:', type);
+      if (stlFiles.length > 0) {
+        // 🔴 添加：如果当前不是 modify 模式，自动切换
+        if (type !== 'modify') {
+          onTypeChange?.('modify');
+          
+          console.log('🔴 Switching to modify mode');
+          console.log('🔴 current type:', type)
+        }
+        console.log('🔴 Calling addItems');
+        addItems(stlFiles as unknown as FileList);
+      } else {
+        toast({
+          title: 'Invalid file type',
+          description: 'Please select an STL file',
+          variant: 'destructive',
+        });
+      }
+    }
+    // 🔴 修复：正确重置 input
+    if (event.target) {
+      event.target.value = '';
+    }
+  };
   // Parametric mode: bounding box and filename from STL parsing
   const [meshBoundingBox, setMeshBoundingBox] = useState<BoundingBox | null>(
     null,
@@ -599,7 +640,9 @@ function TextAreaChat({
       );
     }
   }, [polygonOverrides]);
-
+  useEffect(() => {
+    console.log('🟢 mesh state changed:', mesh);
+  }, [mesh]);
   // Persist mesh topology to localStorage
   useEffect(() => {
     if (typeof window !== 'undefined') {
@@ -759,6 +802,13 @@ function TextAreaChat({
         ...(meshBoundingBox && { meshBoundingBox }),
         ...(meshFilename && { meshFilename }),
       };
+    }else if (type === 'modify' && mesh){
+      content = {
+      ...content,
+      mesh: { id: mesh.id, fileType: 'stl' },
+      ...(meshBoundingBox && { meshBoundingBox }),
+      ...(meshFilename && { meshFilename }),
+    };
     }
     onSubmit(content);
     setInput('');
@@ -809,6 +859,18 @@ function TextAreaChat({
         );
 
       if (error) throw error;
+
+      // Create a record in the meshes table immediately so previews can work before submit
+      const { error: dbError } = await supabase.from('meshes').upsert({
+        id: id,
+        user_id: conversation.user_id,
+        conversation_id: conversation.id,
+        status: 'success',
+        file_type: fileExtension,
+        prompt: { text: `User uploaded ${fileExtension}` }
+      });
+
+      if (dbError) console.error('Error creating mesh record:', dbError);
 
       // Check if preview exists in storage
       const previewPath = `${conversation.user_id}/${conversation.id}/preview-${id}`;
@@ -862,157 +924,366 @@ function TextAreaChat({
     },
   });
 
+  // const addItems = async (files: FileList) => {
+  //   console.log('🟠 addItems called with:', items.map(f => f.name));
+  //   console.log('🟠 current type:', type);
+  
+  // //   const filteredMeshes = Array.from(files).filter((item) => {
+  // //   const isMesh = isSupportedMeshFile(item.name, type);
+  // //   console.log('🟠 Checking file:', item.name, 'isMesh:', isMesh);
+  // //   const isSTL = item.name.toLowerCase().endsWith('.stl');
+  // //   const checkType = isSTL ? 'modify' : type;
+    
+    
+  // //   console.log('🟠 Checking file:', item.name, 'isSTL:', isSTL, 'checkType:', checkType, 'isMesh:', isMesh);
+  // //   return isMesh;
+  // // });
+    
+  
+  //   // console.log('🟠 filteredMeshes:', filteredMeshes.map(f => f.name));
+  //   // if (filteredMeshes.length === 0) {
+  //   //   console.error('❌ No meshes passed filter!');
+  //   //   return;
+  //   // }
+
+  //   const newItems = Array.from(files);
+  //   let hasSmallImages = false;
+  //   let hasLargeImages = false;
+  //   let hasInvalidImages = false;
+  //   let hasInvalidItems = false;
+  //   const MAX_FILE_SIZE = 100 * 1024 * 1024; // 100MB limit
+
+  //   const validImages = await Promise.all(
+  //     newItems.map(async (file) => {
+  //       // First check file type Must be jpeg, png, gif, or webp.
+  //       if (!file.type.includes('image')) {
+  //         return null;
+  //       }
+
+  //       if (!VALID_IMAGE_FORMATS.includes(file.type)) {
+  //         hasInvalidImages = true;
+  //         return null;
+  //       }
+
+  //       // Check file size
+  //       if (file.size > MAX_FILE_SIZE) {
+  //         hasLargeImages = true;
+  //         return null;
+  //       }
+
+  //       // Check dimensions asynchronously
+  //       return new Promise<File | null>((resolve) => {
+  //         const img = new Image();
+  //         img.src = URL.createObjectURL(file);
+  //         img.onload = () => {
+  //           if (img.naturalWidth < 256 || img.naturalHeight < 256) {
+  //             hasSmallImages = true;
+  //             resolve(null); // Image too small
+  //           } else {
+  //             resolve(file); // Valid image
+  //           }
+  //           URL.revokeObjectURL(img.src);
+  //         };
+  //         img.onerror = () => {
+  //           resolve(null); // Invalid image
+  //           URL.revokeObjectURL(img.src);
+  //         };
+  //       });
+  //     }),
+  //   );
+
+  //   const validMeshes = newItems.map((file) => {
+  //     if (!isSupportedMeshFile(file.name, type)) {
+  //       return null;
+  //     }
+
+  //     return file;
+  //   });
+
+  //   // Filter out null values (invalid images)
+  //   const filteredImages = validImages.filter(
+  //     (img): img is File => img !== null,
+  //   );
+
+  //   const filteredMeshes = validMeshes.filter(
+  //     (mesh): mesh is File => mesh !== null,
+  //   );
+
+  //   hasInvalidItems =
+  //     newItems.length > filteredImages.length + filteredMeshes.length;
+
+  //   // Show specific errors first, then generic error only if there are truly invalid file types
+  //   if (hasSmallImages) {
+  //     toast({
+  //       title: 'Image too small',
+  //       description:
+  //         'Some images were not added because they are smaller than 256x256 pixels.',
+  //     });
+  //   } else if (hasLargeImages) {
+  //     toast({
+  //       title: 'Image too large',
+  //       description:
+  //         'Some images were not added because they are larger than 100MB.',
+  //     });
+  //   } else if (hasInvalidImages) {
+  //     toast({
+  //       title: 'Invalid image format',
+  //       description:
+  //         'Some images were not added because they are not valid image formats. Must be jpeg, png, or webp.',
+  //     });
+  //   } else if (hasInvalidItems) {
+  //     toast({
+  //       title: 'Invalid file format',
+  //       description:
+  //         type === 'creative'
+  //           ? 'Some files were not added because they are not valid file formats. Must be jpeg, png, webp, glb, stl, or obj.'
+  //           : 'Some files were not added because they are not valid file formats. Must be jpeg, png, webp, or stl.',
+  //     });
+  //   }
+
+  //   filteredMeshes.forEach(async (file) => {
+  //     const tempId = crypto.randomUUID();
+  //     const fileType = getMeshFileType(file.name);
+  //     console.log('🔵 Processing mesh:', file.name);
+  //     console.log('🔵 fileType:', fileType);
+  //     console.log('🔵 Setting mesh uploading:', { id: tempId, isUploading: true, source: 'upload', fileType });
+  //     setMesh({ id: tempId, isUploading: true, source: 'upload', fileType });
+  //     try {
+  //       // For parametric mode STL files, extract bounding box and generate multi-angle renders
+  //       if (type === 'parametric' || type === 'modify'&& fileType === 'stl') {
+  //         const { geometry, boundingBox } = await parseSTL(file);
+  //         setMeshBoundingBox(boundingBox);
+  //         setMeshFilename(file.name);
+
+  //         // Store STL blob in context for WASM filesystem access
+  //         meshFiles.setMeshFile(file.name, file);
+
+  //         // Generate multi-angle renders and upload as images
+  //         const renders = await renderMultipleAngles(geometry, boundingBox);
+  //         for (const renderBlob of renders) {
+  //           const renderId = crypto.randomUUID();
+  //           const renderFile = new File(
+  //             [renderBlob],
+  //             `render-${renderId}.png`,
+  //             {
+  //               type: 'image/png',
+  //             },
+  //           );
+  //           const url = URL.createObjectURL(renderBlob);
+  //           setImages((prevImages) => [
+  //             ...prevImages,
+  //             { id: renderId, isUploading: true, source: 'upload', url },
+  //           ]);
+  //           try {
+  //             const signedUrl = await uploadImageAsync({
+  //               file: renderFile,
+  //               id: renderId,
+  //             });
+  //             URL.revokeObjectURL(url);
+  //             setImages((prevImages) =>
+  //               prevImages.map((img) =>
+  //                 img.id === renderId
+  //                   ? { ...img, isUploading: false, url: signedUrl }
+  //                   : img,
+  //               ),
+  //             );
+  //           } catch (renderError) {
+  //             console.error('Error uploading render:', renderError);
+  //             setImages((prevImages) =>
+  //               prevImages.filter((img) => img.id !== renderId),
+  //             );
+  //           }
+  //         }
+
+  //         geometry.dispose();
+  //       }
+        
+
+  //       const url = await uploadMeshAsync({ file: file, id: tempId });
+        
+  //       console.log('🔵 Setting mesh uploaded:', {
+  //         id: tempId,
+  //         isUploading: false,
+  //         url,
+  //         source: 'upload',
+  //         fileType,
+  //       });
+        
+  //       setMesh({
+  //         id: tempId,
+  //         isUploading: false,
+  //         url,
+  //         source: 'upload',
+  //         fileType,
+  //       });
+  //     } catch (error) {
+  //       console.error('Error uploading mesh:', error);
+  //       setMesh(null);
+  //       setMeshBoundingBox(null);
+  //       setMeshFilename(null);
+  //     }
+  //   });
+
+  //   // Upload each valid image immediately
+  //   filteredImages.forEach(async (file) => {
+  //     const tempId = crypto.randomUUID();
+  //     const url = URL.createObjectURL(file);
+  //     setImages((prevImages) => [
+  //       ...prevImages,
+  //       { id: tempId, isUploading: true, source: 'upload', url },
+  //     ]);
+  //     try {
+  //       const signedUrl = await uploadImageAsync({ file, id: tempId });
+  //       URL.revokeObjectURL(url);
+  //       setImages((prevImages) =>
+  //         prevImages.map((img) =>
+  //           img.id === tempId
+  //             ? { ...img, isUploading: false, url: signedUrl }
+  //             : img,
+  //         ),
+  //       );
+  //     } catch (error) {
+  //       console.error('Error uploading image:', error);
+  //       setImages((prevImages) =>
+  //         prevImages.filter((img) => img.id !== tempId),
+  //       );
+  //     }
+  //   });
+  // };
   const addItems = async (files: FileList) => {
+    console.log('🟠 addItems called with:', Array.from(files).map(f => f.name));  // ✅ 使用 files
+    console.log('🟠 current type:', type);
+
     const newItems = Array.from(files);
     let hasSmallImages = false;
     let hasLargeImages = false;
     let hasInvalidImages = false;
     let hasInvalidItems = false;
-    const MAX_FILE_SIZE = 100 * 1024 * 1024; // 100MB limit
+    const MAX_FILE_SIZE = 100 * 1024 * 1024;
 
+    // 过滤有效图片
     const validImages = await Promise.all(
       newItems.map(async (file) => {
-        // First check file type Must be jpeg, png, gif, or webp.
-        if (!file.type.includes('image')) {
-          return null;
-        }
-
+        if (!file.type.includes('image')) return null;
         if (!VALID_IMAGE_FORMATS.includes(file.type)) {
           hasInvalidImages = true;
           return null;
         }
-
-        // Check file size
         if (file.size > MAX_FILE_SIZE) {
           hasLargeImages = true;
           return null;
         }
-
-        // Check dimensions asynchronously
         return new Promise<File | null>((resolve) => {
           const img = new Image();
           img.src = URL.createObjectURL(file);
           img.onload = () => {
             if (img.naturalWidth < 256 || img.naturalHeight < 256) {
               hasSmallImages = true;
-              resolve(null); // Image too small
+              resolve(null);
             } else {
-              resolve(file); // Valid image
+              resolve(file);
             }
             URL.revokeObjectURL(img.src);
           };
           img.onerror = () => {
-            resolve(null); // Invalid image
+            resolve(null);
             URL.revokeObjectURL(img.src);
           };
         });
-      }),
+      })
     );
 
+    // 🔴 关键修复：使用 checkType 过滤 STL 文件
     const validMeshes = newItems.map((file) => {
-      if (!isSupportedMeshFile(file.name, type)) {
+      const isSTL = file.name.toLowerCase().endsWith('.stl');
+      const checkType = isSTL ? 'modify' : type;  // ✅ STL 强制用 modify 检查
+      if (!isSupportedMeshFile(file.name, checkType)) {
+        console.log('🟠 File filtered out:', file.name, 'checkType:', checkType);
         return null;
       }
-
+      console.log('🟠 File passed filter:', file.name, 'checkType:', checkType);
       return file;
     });
 
-    // Filter out null values (invalid images)
-    const filteredImages = validImages.filter(
-      (img): img is File => img !== null,
-    );
+    const filteredImages = validImages.filter((img): img is File => img !== null);
+    const filteredMeshes = validMeshes.filter((mesh): mesh is File => mesh !== null);
 
-    const filteredMeshes = validMeshes.filter(
-      (mesh): mesh is File => mesh !== null,
-    );
+    console.log('🟠 filteredImages:', filteredImages.length);
+    console.log('🟠 filteredMeshes:', filteredMeshes.map(f => f.name));
 
-    hasInvalidItems =
-      newItems.length > filteredImages.length + filteredMeshes.length;
+    hasInvalidItems = newItems.length > filteredImages.length + filteredMeshes.length;
 
-    // Show specific errors first, then generic error only if there are truly invalid file types
+    // 显示错误提示
     if (hasSmallImages) {
-      toast({
-        title: 'Image too small',
-        description:
-          'Some images were not added because they are smaller than 256x256 pixels.',
-      });
+      toast({ title: 'Image too small', description: 'Some images were too small.' });
     } else if (hasLargeImages) {
-      toast({
-        title: 'Image too large',
-        description:
-          'Some images were not added because they are larger than 100MB.',
-      });
+      toast({ title: 'Image too large', description: 'Some images were too large.' });
     } else if (hasInvalidImages) {
-      toast({
-        title: 'Invalid image format',
-        description:
-          'Some images were not added because they are not valid image formats. Must be jpeg, png, or webp.',
-      });
+      toast({ title: 'Invalid image format', description: 'Some images were invalid.' });
     } else if (hasInvalidItems) {
       toast({
         title: 'Invalid file format',
-        description:
-          type === 'creative'
-            ? 'Some files were not added because they are not valid file formats. Must be jpeg, png, webp, glb, stl, or obj.'
-            : 'Some files were not added because they are not valid file formats. Must be jpeg, png, webp, or stl.',
+        description: 'Some files were not valid formats.',
       });
     }
 
+    // 🔴 处理 mesh 文件
     filteredMeshes.forEach(async (file) => {
       const tempId = crypto.randomUUID();
       const fileType = getMeshFileType(file.name);
+      
+      console.log('🔵 Processing mesh:', file.name);
+      console.log('🔵 fileType:', fileType);
+      
       setMesh({ id: tempId, isUploading: true, source: 'upload', fileType });
+      
       try {
-        // For parametric mode STL files, extract bounding box and generate multi-angle renders
-        if (type === 'parametric' && fileType === 'stl') {
+        // 🔴 关键修复：添加括号
+        if ((type === 'parametric' || type === 'modify') && fileType === 'stl') {
+          console.log('🔵 Parsing STL:', file.name);
           const { geometry, boundingBox } = await parseSTL(file);
           setMeshBoundingBox(boundingBox);
           setMeshFilename(file.name);
+          console.log('🔵 meshFilename set:', file.name);
 
-          // Store STL blob in context for WASM filesystem access
           meshFiles.setMeshFile(file.name, file);
 
-          // Generate multi-angle renders and upload as images
           const renders = await renderMultipleAngles(geometry, boundingBox);
+          console.log('🔵 Renders generated:', renders.length);
+          
           for (const renderBlob of renders) {
             const renderId = crypto.randomUUID();
-            const renderFile = new File(
-              [renderBlob],
-              `render-${renderId}.png`,
-              {
-                type: 'image/png',
-              },
-            );
+            const renderFile = new File([renderBlob], `render-${renderId}.png`, {
+              type: 'image/png',
+            });
             const url = URL.createObjectURL(renderBlob);
             setImages((prevImages) => [
               ...prevImages,
               { id: renderId, isUploading: true, source: 'upload', url },
             ]);
+            
             try {
-              const signedUrl = await uploadImageAsync({
-                file: renderFile,
-                id: renderId,
-              });
+              const signedUrl = await uploadImageAsync({ file: renderFile, id: renderId });
               URL.revokeObjectURL(url);
               setImages((prevImages) =>
                 prevImages.map((img) =>
-                  img.id === renderId
-                    ? { ...img, isUploading: false, url: signedUrl }
-                    : img,
+                  img.id === renderId ? { ...img, isUploading: false, url: signedUrl } : img,
                 ),
               );
             } catch (renderError) {
               console.error('Error uploading render:', renderError);
-              setImages((prevImages) =>
-                prevImages.filter((img) => img.id !== renderId),
-              );
+              setImages((prevImages) => prevImages.filter((img) => img.id !== renderId));
             }
           }
 
           geometry.dispose();
         }
 
+        console.log('🔵 Uploading mesh:', file.name);
         const url = await uploadMeshAsync({ file: file, id: tempId });
+        console.log('🔵 Mesh uploaded, url:', url);
+        
+        // 🔴 关键修复：url 定义在前
         setMesh({
           id: tempId,
           isUploading: false,
@@ -1021,14 +1292,14 @@ function TextAreaChat({
           fileType,
         });
       } catch (error) {
-        console.error('Error uploading mesh:', error);
+        console.error('❌ Error uploading mesh:', error);
         setMesh(null);
         setMeshBoundingBox(null);
         setMeshFilename(null);
       }
     });
 
-    // Upload each valid image immediately
+    // 处理图片文件
     filteredImages.forEach(async (file) => {
       const tempId = crypto.randomUUID();
       const url = URL.createObjectURL(file);
@@ -1036,25 +1307,21 @@ function TextAreaChat({
         ...prevImages,
         { id: tempId, isUploading: true, source: 'upload', url },
       ]);
+      
       try {
         const signedUrl = await uploadImageAsync({ file, id: tempId });
         URL.revokeObjectURL(url);
         setImages((prevImages) =>
           prevImages.map((img) =>
-            img.id === tempId
-              ? { ...img, isUploading: false, url: signedUrl }
-              : img,
+            img.id === tempId ? { ...img, isUploading: false, url: signedUrl } : img,
           ),
         );
       } catch (error) {
         console.error('Error uploading image:', error);
-        setImages((prevImages) =>
-          prevImages.filter((img) => img.id !== tempId),
-        );
+        setImages((prevImages) => prevImages.filter((img) => img.id !== tempId));
       }
     });
   };
-
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
@@ -1094,9 +1361,24 @@ function TextAreaChat({
   };
 
   const handleItemsChange = (event: ChangeEvent<HTMLInputElement>) => {
-    const selectedItems = event.target.files;
-    if (selectedItems && selectedItems.length > 0) {
-      addItems(selectedItems);
+    const selectedFiles = event.target.files;
+    if (selectedFiles && selectedFiles.length > 0) {
+      // 检查是否有 STL 文件
+      const hasSTL = Array.from(selectedFiles).some(
+        file => file.name.toLowerCase().endsWith('.stl')
+      );
+      
+      // 如果有 STL 且当前不是 modify 模式，自动切换到 modify
+      if (hasSTL && type !== 'modify') {
+        onTypeChange?.('modify');
+      }
+      
+      // 添加文件
+      addItems(selectedFiles);
+    }
+    // Reset input value to allow selecting the same file again
+    if (selectedFiles) {
+      (event.target as HTMLInputElement).value = '';
     }
   };
 
@@ -1399,6 +1681,11 @@ function TextAreaChat({
                         exit="exit"
                         layout
                       >
+                        <div className="absolute inset-0 flex items-center justify-center rounded-md bg-black/70 p-1">
+                          <span className="text-xs text-white truncate max-w-full" title={meshFilename}>
+                            {meshFilename || 'STL'}
+                          </span>
+                        </div>
                         {mesh.url && (
                           <img
                             src={mesh.url}
@@ -1596,7 +1883,41 @@ function TextAreaChat({
                 <ImagePlus className="h-5 w-5" />
               </Button>
             </div>
-
+            {/* STL 上传按钮 - 新增 */}
+            <div className={cn(
+              'transition-all duration-300 ease-out',
+              'pointer-events-auto scale-100 opacity-100',
+            )}>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <label
+                    htmlFor="stl-upload"
+                    className={`flex h-8 w-8 items-center justify-center rounded-lg border border-[#2a2a2a] bg-adam-background-2 text-sm transition-colors ${
+                      disabled 
+                        ? 'opacity-50 cursor-not-allowed' 
+                        : 'cursor-pointer hover:bg-adam-bg-secondary-dark'
+                    } ${
+                      type === 'modify' 
+                        ? 'border-adam-blue/50 bg-adam-blue/10 text-adam-blue'  // ✅ 选中状态
+                        : 'text-adam-text-secondary'
+                    }`}
+                  >
+                    <STLLoadIcon className="h-5 w-5" />
+                  </label>
+                </TooltipTrigger>
+                <TooltipContent>上传 STL 文件（自动切换到 modify 模式）</TooltipContent>
+              </Tooltip>
+              <input
+                id="stl-upload"
+                type="file"
+                accept=".stl"
+                multiple
+                onChange={handleSTLFileChange}
+                className="hidden"
+                disabled={disabled}
+              />
+            </div>
+            
             {/* Creative mode toggle button */}
             {onTypeChange && (
               <Tooltip>
@@ -1609,12 +1930,21 @@ function TextAreaChat({
                         ? 'border-adam-blue/50 bg-adam-blue/10 text-adam-blue'
                         : 'text-adam-text-secondary hover:bg-adam-bg-secondary-dark',
                     )}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onTypeChange(
-                        type === 'parametric' ? 'creative' : 'parametric',
-                      );
-                    }}
+                    // onClick={(e) => {
+                    //   e.stopPropagation();
+                    //   onTypeChange(
+                    //     type === 'parametric' ? 'creative' : 'parametric',
+                    //   );
+                    // }}
+                      onClick={() => {
+                        if (type === 'parametric') {
+                          onTypeChange('creative');
+                        } else if (type === 'creative') {
+                          onTypeChange('modify');
+                        } else {
+                          onTypeChange('parametric');
+                        }
+                      }}
                   >
                     <Box className="h-4 w-4" />
                     <span className="hidden text-xs lg:inline">Mesh</span>
@@ -1623,6 +1953,8 @@ function TextAreaChat({
                 <TooltipContent>
                   {type === 'parametric'
                     ? 'Switch to Creative mode'
+                    :  type === 'creative'
+                    ? 'Modify mode'
                     : 'Switch to Parametric mode'}
                 </TooltipContent>
               </Tooltip>
@@ -1690,7 +2022,7 @@ function TextAreaChat({
                   images.some((img) => img.isUploading) && 'opacity-50',
                 )}
                 disabled={
-                  (images.length === 0 && !input?.trim()) ||
+                  (images.length === 0 && !input?.trim()) && !mesh ||
                   isLoading ||
                   images.some((img) => img.isUploading) ||
                   disabled

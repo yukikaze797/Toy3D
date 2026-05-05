@@ -90,9 +90,32 @@ function GoogleSvg() {
   );
 }
 
+
 export const FacebookIcon = createLucideIcon('facebook', <FacebookSvg />);
 export const TwitterIcon = createLucideIcon('twitter', <TwitterSvg />);
 export const GitHubIcon = createLucideIcon('github', <GitHubSvg />);
 export const DiscordIcon = createLucideIcon('discord', <DiscordSvg />);
 export const GoogleIcon = createLucideIcon('google', <GoogleSvg />);
 export const WhatsAppIcon = createLucideIcon('whatsapp', <WhatsAppSvg />);
+
+export const STLLoadIcon = ({ className = "h-6 w-6" }: { className?: string }) => {
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+    >
+      {/* 立方体轮廓 */}
+      <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" />
+      {/* 上传箭头 */}
+      <polyline points="12 8 12 16" />
+      <polyline points="8 12 12 8 16 12" />
+    </svg>
+  );
+};
+

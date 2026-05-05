@@ -44,10 +44,12 @@ export async function renderMultipleAngles(
   boundingBox: BoundingBox,
 ): Promise<Blob[]> {
   const cameraAngles = [
-    { position: [1, 1, 1], name: 'isometric' },
     { position: [0, 0, 1], name: 'top' },
+    { position: [0, 0, -1], name: 'bottom' },
     { position: [0, -1, 0], name: 'front' },
+    { position: [0, 1, 0], name: 'back' },
     { position: [1, 0, 0], name: 'right' },
+    { position: [-1, 0, 0], name: 'left' },
   ];
 
   const renders: Blob[] = [];

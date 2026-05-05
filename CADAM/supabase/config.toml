@@ -4,6 +4,14 @@
 # working directory name when running `supabase init`.
 project_id = "cadam"
 
+[api]
+# 允许的CORS来源
+enabled = true
+port = 54321
+schemas = ["public", "storage", "graphql_public"]
+extra_search_path = ["public", "extensions"]
+max_rows = 1000
+
 [auth.email]
 enable_signup = true
 
@@ -62,6 +70,10 @@ enabled = true
 verify_jwt = true
 import_map = "./functions/creative-chat/deno.json"
 entrypoint = "./functions/creative-chat/index.ts"
+
+[functions.reco]
+enabled = true
+verify_jwt = true
 
 [storage.buckets.meshes]
 public = false
