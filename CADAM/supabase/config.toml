@@ -71,6 +71,10 @@ verify_jwt = true
 import_map = "./functions/creative-chat/deno.json"
 entrypoint = "./functions/creative-chat/index.ts"
 
+[functions.modify-chat]
+enabled = true
+verify_jwt = true
+
 [functions.reco]
 enabled = true
 verify_jwt = true

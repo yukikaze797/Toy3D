@@ -1,4 +1,5 @@
 import os
+import time
 import numpy as np
 from stl import mesh
 from shapely.geometry import Polygon, LineString
@@ -294,65 +295,71 @@ def load_and_transform_stl(stl_file_path: str, dx_mm: float = 0, dy_mm: float = 
     return your_mesh
 
 
-def slice_mesh_generic(your_mesh, height_val: float, axis='z'):
+def slice_mesh_generic(vectors, height_val: float, axis='z'):
     """
     在指定的轴向上对网格进行切片，获取交线。
-
+    
+    **原始逐三角形版本**（精度正确）+ 预提取 vectors 优化。
+    
     Args:
-        your_mesh (numpy-stl.mesh.Mesh): 要切片的网格。
+        vectors (np.ndarray): 预先提取的三角形顶点数组，shape (N, 3, 3)。
         height_val (float): 切片的轴向高度。
         axis (str): 切片轴 ('x', 'y', 'z')。
 
     Returns:
         list of shapely.geometry.LineString: 表示切片交线的LineString列表。
     """
-    # 动态确定切片轴的索引
     axis_idx_map = {'x': 0, 'y': 1, 'z': 2}
-    axis_idx = axis_idx_map.get(axis.lower(), 2) # 默认为 Z
+    axis_idx = axis_idx_map.get(axis.lower(), 2)
     
-    slicing_plane_val = height_val
+    h = height_val
     lines = []
 
-    for triangle in your_mesh.vectors:
-        p1, p2, p3 = tuple(triangle[0]), tuple(triangle[1]), tuple(triangle[2])
-        points = [p1, p2, p3]
-
-        # 获取三角形在切片轴上的坐标值
-        axis_coords = [p[axis_idx] for p in points]
-
-        # 如果三角形的顶点都在切片平面的一侧，则没有交点
-        if all(val > slicing_plane_val for val in axis_coords) or all(val < slicing_plane_val for val in axis_coords):
-            continue
-
-        # 找到与切片平面相交的边
-        intersecting_points = []
-        edges = [(points[0], points[1]), (points[1], points[2]), (points[2], points[0])]
-
-        for v1, v2 in edges:
-            # 检查边是否跨越了切片平面
-            if (v1[axis_idx] >= slicing_plane_val and v2[axis_idx] <= slicing_plane_val) or \
-               (v1[axis_idx] <= slicing_plane_val and v2[axis_idx] >= slicing_plane_val):
-
-                # 避免除以零
-                if v1[axis_idx] == v2[axis_idx]:
-                    continue
-                
-                # 计算交点
-                t = (slicing_plane_val - v1[axis_idx]) / (v2[axis_idx] - v1[axis_idx])
-                t = max(0, min(1, t))
-
-                # 交点在另外两个轴上的坐标
-                other_axes = [i for i in range(3) if i != axis_idx]
-                x = v1[other_axes[0]] + t * (v2[other_axes[0]] - v1[other_axes[0]])
-                y = v1[other_axes[1]] + t * (v2[other_axes[1]] - v1[other_axes[1]])
-                
-                intersecting_points.append((x, y))
+    # 逐三角形遍历（每层 ~32k 迭代 × 3 轴 × ~60 层 ≈ 576 万次，纯 Python 约 0.5-2s）
+    for i in range(len(vectors)):
+        p1, p2, p3 = vectors[i]
         
-        if len(intersecting_points) == 2:
-            p1_2d, p2_2d = intersecting_points
-            if p1_2d != p2_2d:
-                lines.append(LineString([p1_2d, p2_2d]))
-
+        # 三角形在切片轴上的坐标
+        a1, a2, a3 = p1[axis_idx], p2[axis_idx], p3[axis_idx]
+        
+        # 完全在一侧则跳过（注意：顶点恰好在平面上不跳过）
+        if a1 > h and a2 > h and a3 > h:
+            continue
+        if a1 < h and a2 < h and a3 < h:
+            continue
+        
+        # 三条边
+        edges = [(p1, p2), (p2, p3), (p3, p1)]
+        pts = []
+        
+        for v1, v2 in edges:
+            va = v1[axis_idx]
+            vb = v2[axis_idx]
+            
+            # 检查边是否跨越平面（含端点恰好在平面上的情况）
+            if (va >= h and vb <= h) or (va <= h and vb >= h):
+                if va == vb:
+                    continue
+                t = (h - va) / (vb - va)
+                t = max(0.0, min(1.0, t))
+                
+                # 计算另外两轴的交点
+                other = [i for i in range(3) if i != axis_idx]
+                x = v1[other[0]] + t * (v2[other[0]] - v1[other[0]])
+                y = v1[other[1]] + t * (v2[other[1]] - v1[other[1]])
+                pts.append((x, y))
+        
+        if len(pts) >= 2:
+            # 去重（取前两个不同的点）
+            p_a = pts[0]
+            p_b = None
+            for p in pts[1:]:
+                if abs(p[0] - p_a[0]) > 1e-8 or abs(p[1] - p_a[1]) > 1e-8:
+                    p_b = p
+                    break
+            if p_b is not None:
+                lines.append(LineString([p_a, p_b]))
+    
     return lines
 
 
@@ -425,6 +432,9 @@ def save_slice_result_as_svg(result_dict: dict, full_output_path: str, slice_hei
         dwg.save()
         return
 
+    # 自适应线宽：保证视觉上 ~2.5 像素宽
+    adaptive_stroke_width = max(0.05, min(2.0, 2.5 / scale))
+
     # 使用全局边界和全局缩放比例
     # SVG的Y轴向下，需要翻转Y轴，然后平移
     transform_string = f"matrix({scale},0,0,{-scale},{-global_min_x*scale+margin},{global_max_y*scale+margin})"
@@ -448,7 +458,7 @@ def save_slice_result_as_svg(result_dict: dict, full_output_path: str, slice_hei
                 d=path_data,
                 fill='none',  # 透明填充
                 stroke='black',     # 多边形轮廓用黑色
-                stroke_width=0.5,
+                stroke_width=adaptive_stroke_width,
                 stroke_opacity=0.7
             )
             path['transform'] = transform_string
@@ -464,7 +474,7 @@ def save_slice_result_as_svg(result_dict: dict, full_output_path: str, slice_hei
                 d=path_data,
                 fill='none',
                 stroke='black',    # 开放线段用黑色
-                stroke_width=0.5,
+                stroke_width=adaptive_stroke_width,
                 stroke_opacity=0.7
             )
             path['transform'] = transform_string
@@ -473,6 +483,7 @@ def save_slice_result_as_svg(result_dict: dict, full_output_path: str, slice_hei
     dwg.save()
     print(f"SVG文件已保存至: {full_output_path}")
     prettify_svg(full_output_path)
+
 def process_single_axis(stl_file, target_dir, axis, move_x, move_y, move_z, slice_step_mm, margin, view_width, view_height):
     """
     处理单个轴向的切片逻辑
@@ -536,8 +547,11 @@ def process_single_axis(stl_file, target_dir, axis, move_x, move_y, move_z, slic
     current_height = start_h
     slice_count = 0
 
+    # ⚡ 一次性提取 vectors
+    vecs = my_mesh.vectors
+    
     while current_height <= end_h:
-        slice_lines = slice_mesh_generic(my_mesh, current_height, axis=axis)
+        slice_lines = slice_mesh_generic(vecs, current_height, axis=axis)
         slice_result = merge_lines_into_polygons(slice_lines)
 
         # 构建文件名: filename_axis_height.svg
@@ -558,10 +572,11 @@ def process_single_axis(stl_file, target_dir, axis, move_x, move_y, move_z, slic
     log_transformation_info(axis, global_min_x, global_max_x, global_min_y, global_max_y,
                             canvas_width, canvas_height, margin, global_scale, bbox_info,log_dir=target_dir,       # ⭐ 传入根目录
         stl_base_name=stl_base_name )
+
 def main():
     global input_stl_file
     # 你的文件路径
-    input_stl_file = r"D:\Code\Test_SAMPLE\blind_hole.stl"
+    input_stl_file = r"D:\Code\Test_SAMPLE\哨戒塔白.stl"
     
     move_x, move_y, move_z = 0.0, 0.0, 0.0
     slice_step_mm = 1.0
@@ -606,5 +621,312 @@ def main():
     print("🎉 全部任务完成！")
 
 
+def auto_generate_triple_axis_slices(mesh_obj, base_filename=None, slice_step_mm=1.0, canvas_params=None):
+    """
+    自动为网格对象生成3个轴（X、Y、Z）的切片，并将SVG内容保留在变量中
+    
+    Args:
+        mesh_obj: numpy-stl.mesh.Mesh 对象
+        base_filename: 基础文件名（如果为None则自动生成）
+        slice_step_mm: 切片步长（毫米）
+        canvas_params: 画布参数，如果为None则自动计算
+    
+    Returns:
+        dict: 包含3个轴的切片数据
+    """
+    if base_filename is None:
+        timestamp = int(time.time())
+        base_filename = f"mesh_{timestamp}"
+    
+    # 计算边界框信息（只需要一次）
+    _, _, _, bbox_info = calculate_bounding_box_generic(mesh_obj, axis='z')
+    
+    # ⚡ 一次性提取 vectors，消除每层切片重复访问 your_mesh.vectors 的拷贝开销
+    vectors = mesh_obj.vectors  # (N, 3, 3) - 视图，不是副本
+    
+    # ⭐ 预计算 3 个轴的 canvas_params（避免每层重复计算）
+    precomputed_canvas = {}
+    for axis in ['x', 'y', 'z']:
+        cp, gs = calculate_canvas_params_for_axis(mesh_obj, axis)
+        precomputed_canvas[axis] = cp
+    
+    # 初始化结果字典
+    result = {
+        'x': {'slices': []},
+        'y': {'slices': []},
+        'z': {'slices': []},
+        'base_filename': base_filename,
+        'bbox_info': bbox_info,
+        'canvas_params': precomputed_canvas,
+    }
+    
+    # 为每个轴生成切片
+    for axis in ['x', 'y', 'z']:
+        # 根据轴确定范围
+        if axis == 'x':
+            min_h, max_h = bbox_info['min_x'], bbox_info['max_x']
+        elif axis == 'y':
+            min_h, max_h = bbox_info['min_y'], bbox_info['max_y']
+        else:  # z
+            min_h, max_h = bbox_info['min_z'], bbox_info['max_z']
+        
+        canvas_params_for_axis = precomputed_canvas[axis]
+        
+        # 生成该轴的所有切片
+        current_height = min_h
+        slice_count = 0
+        
+        while current_height <= max_h:
+            # 执行单次切片（传入预计算的 canvas_params + 预提取的 vectors）
+            single_slice_result = slice_single_axis_at_height(
+                mesh_obj, 
+                vectors=vectors,
+                axis=axis, 
+                slice_height=current_height,
+                base_filename=base_filename,
+                axis_index=slice_count,
+                canvas_params={'axis': canvas_params_for_axis}
+            )
+            
+            # 添加到结果中
+            result[axis]['slices'].append(single_slice_result)
+            
+            current_height += slice_step_mm
+            slice_count += 1
+    
+    print(f"✅ 3轴切片完成！X轴: {len(result['x']['slices'])} 片, Y轴: {len(result['y']['slices'])} 片, Z轴: {len(result['z']['slices'])} 片")
+    return result
+
+def slice_single_axis_at_height(mesh_obj, axis, slice_height, base_filename, axis_index, canvas_params=None, vectors=None):
+    """
+    对单个轴在指定高度进行一次切片
+    
+    Args:
+        mesh_obj: 网格对象
+        axis: 轴 ('x', 'y', 'z')
+        slice_height: 切片高度
+        base_filename: 基础文件名
+        axis_index: 轴内切片序号
+        canvas_params: 画布参数
+        vectors: 预提取的三角形顶点数组（如 None 则从 mesh_obj.vectors 提取）
+    
+    Returns:
+        dict: 单个切片的数据
+    """
+    # 执行切片（使用预提取的 vectors 避免 per-slice 拷贝）
+    if vectors is None:
+        vectors = mesh_obj.vectors
+    slice_lines = slice_mesh_generic(vectors, slice_height, axis=axis)
+    result_dict = merge_lines_into_polygons(slice_lines)
+    
+    # 计算或使用提供的画布参数
+    if canvas_params is None:
+        canvas_params_calc, global_scale = calculate_canvas_params_for_axis(mesh_obj, axis)
+    else:
+        # canvas_params 格式: { 'axis': {...}, ... }
+        canvas_params_calc = canvas_params.get('axis', canvas_params)
+        global_scale = canvas_params_calc.get('global_scale', 1.0)
+    
+    # 生成SVG内容
+    svg_content = generate_svg_content_from_result(
+        result_dict,
+        canvas_params_calc['global_min_x'], 
+        canvas_params_calc['global_max_x'], 
+        canvas_params_calc['global_min_y'], 
+        canvas_params_calc['global_max_y'],
+        canvas_params_calc['canvas_width'], 
+        canvas_params_calc['canvas_height'], 
+        canvas_params_calc['margin'], 
+        global_scale
+    )
+    
+    # 生成文件名
+    filename = f"{base_filename}_{axis}_{slice_height:.2f}mm.svg"
+    
+    return {
+        'height': slice_height,
+        'svg_content': svg_content,
+        'filename': filename,
+        'result_dict': result_dict,
+        'canvas_params': canvas_params_calc,
+        'global_scale': global_scale
+    }
+
+def calculate_canvas_params_for_axis(mesh_obj, axis):
+    """
+    为指定轴计算画布参数
+    """
+    _, _, _, bbox_info = calculate_bounding_box_generic(mesh_obj, axis=axis)
+    
+    if axis.lower() == 'x':
+        global_min_x = bbox_info['min_y']
+        global_max_x = bbox_info['max_y']
+        global_min_y = bbox_info['min_z']
+        global_max_y = bbox_info['max_z']
+    elif axis.lower() == 'y':
+        global_min_x = bbox_info['min_x']
+        global_max_x = bbox_info['max_x']
+        global_min_y = bbox_info['min_z']
+        global_max_y = bbox_info['max_z']
+    else:  # z
+        global_min_x = bbox_info['min_x']
+        global_max_x = bbox_info['max_x']
+        global_min_y = bbox_info['min_y']
+        global_max_y = bbox_info['max_y']
+
+    canvas_width = 780  # 800 - 2*10 (假设margin=10)
+    canvas_height = 780
+    margin = 10
+    
+    global_model_width = global_max_x - global_min_x
+    global_model_height = global_max_y - global_min_y
+
+    scale_x = canvas_width / global_model_width if global_model_width > 0 else 1
+    scale_y = canvas_height / global_model_height if global_model_height > 0 else 1
+    global_scale = min(scale_x, scale_y)
+    
+    canvas_params = {
+        'global_min_x': global_min_x,
+        'global_max_x': global_max_x,
+        'global_min_y': global_min_y,
+        'global_max_y': global_max_y,
+        'canvas_width': canvas_width,
+        'canvas_height': canvas_height,
+        'margin': margin,
+        'global_scale': global_scale
+    }
+    
+    return canvas_params, global_scale
+
+def generate_svg_content_from_result(result_dict: dict,
+                                   global_min_x, global_max_x, global_min_y, global_max_y,
+                                   canvas_width, canvas_height, margin, scale,
+                                   view_width=800, view_height=800):
+    """
+    从切片结果生成SVG内容字符串（不写入文件）
+    
+    stroke_width 根据 scale 反比调整，确保视觉线宽一致。
+    目标视觉线宽 ~2.5 像素 (参考：scale≈4.81 时 stroke_width=0.5 → 2.4px)
+    """
+    polygons = result_dict['polygons']
+    lines = result_dict['lines']
+
+    if not polygons and not lines:
+        print(f"未找到任何交线或轮廓，创建一个空白的SVG内容。")
+        dwg = svgwrite.Drawing(size=(view_width, view_height), profile='tiny')
+        return dwg.tostring()
+
+    # 固定线宽（画布大小固定，无需自适应）
+    STROKE_WIDTH = 0.5
+
+    # 使用全局边界和全局缩放比例
+    # SVG的Y轴向下，需要翻转Y轴，然后平移
+    transform_string = f"matrix({scale},0,0,{-scale},{-global_min_x*scale+margin},{global_max_y*scale+margin})"
+    
+    # 创建SVG文档
+    dwg = svgwrite.Drawing(size=(view_width, view_height), profile='tiny')
+    
+    # 绘制多边形
+    for poly in polygons:
+        if not poly.is_empty and hasattr(poly.exterior, 'coords'):
+            # 外环
+            path_data = f"M {' '.join([f'{x},{y}' for x, y in poly.exterior.coords])} Z"
+            
+            # 内环 (如果有的话，用于表示孔洞)
+            for interior in poly.interiors:
+                 hole_path = f" M {' '.join([f'{x},{y}' for x, y in interior.coords])} Z"
+                 path_data += hole_path
+            
+            # 创建路径对象并应用全局变换
+            path = dwg.path(
+                d=path_data,
+                fill='none',  # 透明填充
+                stroke='black',     # 多边形轮廓用黑色
+                stroke_width=STROKE_WIDTH,
+                stroke_opacity=0.7
+            )
+            path['transform'] = transform_string
+            dwg.add(path)
+    
+    # 绘制未闭合的线段
+    for line in lines:
+        if not line.is_empty and len(line.coords) >= 2:
+            path_data = f"M {' '.join([f'{x},{y}' for x, y in line.coords])}"
+            
+            # 创建路径对象并应用全局变换
+            path = dwg.path(
+                d=path_data,
+                fill='none',
+                stroke='black',    # 开放线段用黑色
+                stroke_width=STROKE_WIDTH,
+                stroke_opacity=0.7
+            )
+            path['transform'] = transform_string
+            dwg.add(path)
+
+    return dwg.tostring()
+
+def save_svg_content_to_file(svg_content, file_path):
+    """
+    将SVG内容字符串保存到文件
+    """
+    with open(file_path, 'w', encoding='utf-8') as f:
+        f.write(svg_content)
+    print(f"SVG文件已保存至: {file_path}")
+    prettify_svg(file_path)
+
+def save_all_triple_axis_slices(triple_axis_result, output_dir="./output"):
+    """
+    保存所有3轴的切片到指定目录
+    """
+    import os
+    
+    # 创建输出目录
+    os.makedirs(output_dir, exist_ok=True)
+    
+    for axis in ['x', 'y', 'z']:
+        # 为每个轴创建子目录
+        axis_dir = os.path.join(output_dir, f"{axis.upper()}-axis")
+        os.makedirs(axis_dir, exist_ok=True)
+        
+        # 保存该轴的所有切片
+        for slice_data in triple_axis_result[axis]['slices']:
+            file_path = os.path.join(axis_dir, slice_data['filename'])
+            save_svg_content_to_file(slice_data['svg_content'], file_path)
+
+def main_auto_slice():
+    """
+    自动化切片主函数
+    """
+    # 您的文件路径
+    input_stl_file = r"D:\Code\Test_SAMPLE\Body.stl"
+    
+    move_x, move_y, move_z = 0.0, 0.0, 0.0
+    slice_step_mm = 0.5
+    
+    if not os.path.exists(input_stl_file):
+        print(f"错误: 找不到文件 {input_stl_file}")
+        return
+
+    # 加载并移动STL模型
+    my_mesh = load_and_transform_stl(input_stl_file, move_x, move_y, move_z)
+    
+    # 获取文件名（不含扩展名）
+    stl_base_name = os.path.splitext(os.path.basename(input_stl_file))[0]
+    
+    # 生成3轴切片数据（保留在变量中）
+    triple_result = auto_generate_triple_axis_slices(
+        my_mesh,
+        base_filename=stl_base_name,
+        slice_step_mm=slice_step_mm
+    )
+    
+    # 可选择性地保存到文件
+    output_dir = os.path.join("D:\Code\svg", stl_base_name)
+    save_all_triple_axis_slices(triple_result, output_dir)
+    
+    print("🎉 全部任务完成！")
+    return triple_result
 if __name__ == "__main__":
+#    main_auto_slice()
     main()

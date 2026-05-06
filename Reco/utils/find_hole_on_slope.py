@@ -9,7 +9,7 @@ from open3d.visualization import rendering
 import os
 import random
 import heapq
-from shapely.geometry import Polygon, LineString
+from shapely.geometry import Point, Polygon, LineString
 import matplotlib.pyplot as plt
 from matplotlib.collections import LineCollection
 from open3d.visualization import rendering
@@ -22,19 +22,17 @@ import warnings
 import math
 import trimesh
 from trimesh.path.entities import Line as PathLineEntity
-# warnings.filterwarnings("ignore", category=np.VisibleDeprecationWarning)
-# from numba import cuda, jit
-# import cupy as cp
 from scipy.spatial import cKDTree
+from find_holes import analyze_holes_from_slice_data
 from reconstruct_2d_shape import reconstruct_2d_contours_final as reconstruct_2d_contours
 from hole_track import analyze_hole_details_adaptive,save_hole_analysis_report
 from slice_mesh import calculate_projection_length_along_normal, slice_mesh_with_connected_contours_fixed as slice_mesh_with_plane
-from slice_mesh import load_mesh
+from slice_mesh import load_mesh,is_parallel_to_axis_planes
 from slice_mesh import draw_hole_bounding_box as draw_hole_bounding_box
-from slice_mesh import save_candicate_slice_to_svg
+from slice_mesh import save_candicate_slice_to_svg,filter_lines_by_boundary
 from reconstruct_2d_shape import project_lines_to_2d_with_basis as project_lines_to_2d_with_basis
-from shapely import area as shapely_area
-
+from shapely import GeometryCollection, MultiLineString, area as shapely_area
+# 基本函数存放
 def setup_logging(log_file_path="visualize_all_region_slices.log"):
     """配置日志记录器"""
     logger = logging.getLogger(__name__)
@@ -273,7 +271,7 @@ def get_region_boundary_as_lines_3d(stl_mesh, region_face_indices, original_mesh
     print(f"  [边界提取] 提取了 {len(boundary_lines_3d)} 条外边界线段。")
     return boundary_lines_3d
 
-
+#获取连通域边界
 def get_region_boundary_as_lines_3d_kdtree(stl_mesh, region_face_indices, original_mesh_o3d, tolerance=1e-6):
     """
     使用 KDTree 进行快速最近邻查找的优化版本。
@@ -462,6 +460,7 @@ def check_holes_in_slice_result(lines_3d, plane_normal, plane_origin, resolution
         print(f"    [孔洞检测] 合并结果为 {merged_geometry.geom_type}，不是带孔的 Polygon。")
 
     return holes_found, hole_polygons
+
 def save_slice_to_svg_boundary(result_input, plane_normal, U_unused, V_unused, plane_origin, offset_mm, normal_vector, output_dir, stl_filename):
     """
     更新版SVG保存函数，区分边界线和内部切片线
@@ -1096,256 +1095,33 @@ def assign_colors_to_region(mesh_o3d, all_regions, hole_region_ids=None):
 
     return new_mesh # 返回新的mesh对象，其中包含了颜色信息
 
-def visualize_region_boundary_3d(stl_mesh, region_info, original_mesh_o3d, color=(1.0, 0.0, 0.0), line_width=2.0):
-    """
-    可视化指定连通域的3D外边界线。
-    
-    Args:
-        stl_mesh: numpy-stl Mesh 对象（用于获取三角形顶点）
-        region_info: region_growing_find_all_surfaces 返回的单个区域字典
-        original_mesh_o3d: open3d.geometry.TriangleMesh（用于精确顶点坐标）
-        color: RGB tuple (0~1)
-        line_width: 线宽（Open3D 中目前不支持动态线宽，但可用 tube 模拟）
-    """
-    # 提取边界线（使用 KDTree 版本，更鲁棒）
-    boundary_lines_3d = get_region_boundary_as_lines_3d_kdtree(
-        stl_mesh, region_info['face_indices'], original_mesh_o3d
-    )
 
-    if not boundary_lines_3d:
-        print("⚠️ 未提取到任何边界线！")
-        return None
-
-    # 转换为 Open3D LineSet
-    lines = []
-    points = []
-    point_idx_map = {}  # 避免重复点
-    next_idx = 0
-
-    for line in boundary_lines_3d:
-        coords = np.array(line.coords)  # shape: (2, 3)
-        p1, p2 = coords[0], coords[1]
-
-        # 添加点（去重）
-        def add_point(p):
-            nonlocal next_idx
-            key = tuple(np.round(p, decimals=6))  # 坐标四舍五入避免浮点误差
-            if key not in point_idx_map:
-                point_idx_map[key] = next_idx
-                points.append(p)
-                next_idx += 1
-            return point_idx_map[key]
-
-        idx1 = add_point(p1)
-        idx2 = add_point(p2)
-        lines.append([idx1, idx2])
-
-    # 创建 LineSet
-    line_set = o3d.geometry.LineSet()
-    line_set.points = o3d.utility.Vector3dVector(points)
-    line_set.lines = o3d.utility.Vector2iVector(lines)
-    line_set.colors = o3d.utility.Vector3dVector([color] * len(lines))
-
-    # （可选）加粗效果：用 Tube（圆柱体）模拟粗线（需要额外几何构建）
-    # 这里先用标准 LineSet，已足够看清轮廓
-
-    return line_set
-
-
-def see_all_region(STL_path = r"D:\Code\Test_SAMPLE\Slope.stl" # 请替换为您的STL文件路径
+def see_all_region(STL_path  
 ):
+    """"
+    古老的主函数，用于加载STL文件，执行连通域分析，并输出结果。
+    """
     # STL_path = r"D:\Code\Test_SAMPLE\hole_on_slope.STL" # 请替换为您的STL文件路径
-    
     start_time = time.time()
-    global_hole_locations = []
-    original_mesh = None
     all_regions = None
-    hole_region_ids = set()
     
-    # 1. 加载原始STL模型 (兼容处理)
-    if os.path.exists(STL_path):
-        try:
-            # 尝试用 Open3D 直接加载
-            original_mesh = o3d.io.read_triangle_mesh(STL_path)
-            print("成功使用 Open3D 直接加载 STL。")
-            if not original_mesh.has_triangle_normals():
-                original_mesh.compute_triangle_normals()
-            
-        except Exception as e:
-            print(f"Open3D 直接加载失败，原因: {e}")
-            print("尝试使用 numpy-stl 作为备选方案...")
-            try:
-                stl_mesh = mesh.Mesh.from_file(STL_path)
+    original_mesh_o3d, stl_mesh_for_analysis = load_mesh(STL_path)
+    all_regions = region_growing_find_all_surfaces(stl_mesh_for_analysis, angle_threshold_deg=1.0)
 
-                # 从 numpy-stl mesh 提取顶点和三角形索引
-                # 顶点: (N*3, 3) -> (M, 3)，需要去重
-                # 三角形索引: (N, 3) -> 指向去重后顶点列表的索引
-                vertices_stl = stl_mesh.vectors.reshape(-1, 3) # 形状: (N*3, 3)
-                
-                # 寻找唯一的顶点及其索引映射
-                unique_vertices, indices = np.unique(vertices_stl, axis=0, return_inverse=True)
-                
-                # 三角形索引: reshape indices 为 (N, 3)
-                triangles_indices = indices.reshape(-1, 3) # 形状: (N, 3)
-
-                # 创建 Open3D mesh
-                vertices_o3d = o3d.utility.Vector3dVector(unique_vertices)
-                triangles_o3d = o3d.utility.Vector3iVector(triangles_indices)
-                
-                original_mesh = o3d.geometry.TriangleMesh(vertices_o3d, triangles_o3d)
-                original_mesh.compute_triangle_normals()
-                print("成功使用 numpy-stl 加载并转换为 Open3D mesh。")
-            except Exception as e2:
-                print(f"使用 numpy-stl 加载也失败: {e2}")
-                original_mesh = None
-    else:
-        print(f"警告: 未找到 STL 文件: {STL_path}")
-        exit(1)
-
-    if original_mesh is not None:
-        # 2. 对原始STL格式进行连通域生长分析
-        stl_mesh_for_analysis = mesh.Mesh.from_file(STL_path)
-        all_regions = region_growing_find_all_surfaces(stl_mesh_for_analysis, angle_threshold_deg=1.0)
-
-        # 3. 输出分析结果
-        print("\n--- 所有找到的连通区域 ---")
-        for region in all_regions[:10]:
-            print(f"区域 #{region['id']}: 面数={region['face_count']}, 总面积={region['total_area']:.2f}, 法线=({region['normal'][0]:.3f}, {region['normal'][1]:.3f}, {region['normal'][2]:.3f})")
-
-        # --- 新增逻辑：遍历所有连通域 ---
-        overall_any_holes_found = False
-        print("\n--- 开始遍历所有连通域进行切片分析 ---")
-        
-        for current_region in all_regions[:100]:
-            print(f"\n--- 正在处理区域 #{current_region['id']} ---")
-            
-            # 你可以在这里添加筛选条件，比如只处理斜面
-            # 计算法线向量各分量的绝对值
-            abs_normal = np.abs(current_region['normal'])
-            max_abs_component = np.max(abs_normal)
-            
-            # 定义一个阈值，当法线的最大分量小于该值时，认为该面不是坐标平面的平行面
-            # 例如，cos(45度) ≈ 0.707。如果最大分量小于 0.707，说明该面与所有坐标轴夹角都大于45度。
-            # 也可以用更小的角度，比如 cos(30度) ≈ 0.866
-            # 角度阈值可以根据需要调整，角度越小（越接近90度），筛选越严格
-            angle_from_axis_deg = 45.0 # 例如，如果面与最近的坐标平面夹角小于45度，则认为是平行面
-            cos_angle_threshold = np.cos(np.radians(90.0 - angle_from_axis_deg)) # 计算余弦值
-            # 注意：np.cos(np.radians(90.0 - angle)) 就是 sin(np.radians(angle))
-            # 当 angle_from_axis_deg = 45 时, cos_angle_threshold = sin(45 deg) ≈ 0.707
-            # 当 angle_from_axis_deg = 30 时, cos_angle_threshold = sin(30 deg) = 0.5
-            # 当 angle_from_axis_deg = 60 时, cos_angle_threshold = sin(60 deg) ≈ 0.866
-            
-            if max_abs_component > cos_angle_threshold:
-                # 如果法线的最大分量大于阈值，说明它很接近某个坐标轴，
-                # 即该面很接近某个坐标平面 (XY, YZ, 或 XZ)，因此不是斜面，跳过。
-                print(f"  区域 #{current_region['id']} 接近坐标平面 (法线: ({current_region['normal'][0]:.3f}, {current_region['normal'][1]:.3f}, {current_region['normal'][2]:.3f}), 最大分量: {max_abs_component:.3f})，跳过。")
-                continue
-            else:
-                # 如果法线的最大分量小于阈值，说明它远离任何一个坐标轴，
-                # 即该面是一个斜面，进行后续分析。
-                print(f"  区域 #{current_region['id']} 判定为斜面 (法线: ({current_region['normal'][0]:.3f}, {current_region['normal'][1]:.3f}, {current_region['normal'][2]:.3f}), 最大分量: {max_abs_component:.3f})，进行分析。")
-
-            # 对当前区域执行多次切片并检测孔洞 (并保存SVG)
-            # slice_results = perform_multiple_slices_and_check_holes(
-            #     stl_mesh_for_analysis, current_region, original_mesh,
-            #     num_slices=3, step_size=0.2, save_svg=True # 例如，7次切片，步长0.02mm
-            # )
-            slice_results = perform_multiple_slices_and_check_holes_fiexd(
-                stl_mesh_for_analysis,STL_path, current_region, original_mesh, num_slices=3,step_size=0.1,save_svg=True)
-            
-            # 汇总当前区域的切片结果
-            region_any_holes_found = False
-            
-            for offset, holes_found, details in slice_results:
-                if holes_found:
-                    region_any_holes_found = True
-                    overall_any_holes_found = True # 更新总体标志
-                    global_hole_locations.append({
-                        'region_id': current_region['id'],
-                        'region_normal': current_region['normal'].copy(), # 使用 copy 避免引用问题
-                        'offset_mm': offset,
-                        'num_holes': len(details),
-                        'hole_details': details # 可选，如果 details 信息很重要
-                    })
-                    print(f"    -> 在区域 #{current_region['id']} (法线: ({current_region['normal'][0]:.3f}, {current_region['normal'][1]:.3f}, {current_region['normal'][2]:.3f})) 的偏移 {offset:.3f} mm 处发现孔洞 ({len(details)} 个)!")
-
-            if not region_any_holes_found:
-                print(f"    -> 区域 #{current_region['id']} 的所有切片中均未发现孔洞。")
-            else:
-                hole_region_ids.add(current_region['id']) # 将检测到孔洞的区域ID添加到集合中
-           
-        print(f"\n*** 总体结论: {'在整个模型中检测到了孔洞!' if overall_any_holes_found else '在整个模型中未检测到孔洞。'} ***")
-        # --- 结束新增逻辑 ---
-        if overall_any_holes_found:
-            print("在整个模型中检测到了孔洞!")
-            print("  详细位置如下:")
-        for entry in global_hole_locations:
-                 # 可以根据需要格式化输出
-                print(f"    - 区域 #{entry['region_id']}, "
-                       f"法线 ({entry['region_normal'][0]:.3f}, {entry['region_normal'][1]:.3f}, {entry['region_normal'][2]:.3f}), "
-                       f"偏移 {entry['offset_mm']:.3f} mm, "
-                       f"发现 {entry['num_holes']} 个孔洞")
-
-        if global_hole_locations:
-            print("\n" + "="*80)
-            print("[开始自适应孔洞深度分析]")
-            
-            # 创建区域ID到区域信息的映射
-            candidate_regions = {region['id']: region for region in all_regions}
-            
-            # 执行自适应深度分析
-            detailed_holes = analyze_hole_details_adaptive(
-                stl_mesh_for_analysis, 
-                original_mesh, 
-                candidate_regions, 
-                global_hole_locations,
-                slice_resolution=0.5,  # 0.05mm步长，可根据精度需求调整
-                overlap_tolerance=0.1   # 10%重叠阈值
-            )
-            
-            # 保存分析报告
-            save_hole_analysis_report(detailed_holes)
-            
-            # 输出分析结果摘要
-            print(f"\n[孔洞分析摘要]")
-            print(f"总识别孔洞数量: {len(detailed_holes)}")
-            
-            for hole in detailed_holes:
-                print(f"  孔洞 #{hole['region_id']}-{hole['hole_id']}: "
-                      f"深度={hole['depth_mm']:.2f}mm, "
-                      f"面积={hole['area_mm2']:.2f}mm², "
-                      f"类型={hole['shape_type']}, "
-                      f"中心={hole['center_3d']}, "
-                      f"置信度={hole['track_confidence']:.2f}")
-        else:
-            print("\n[孔洞分析] 未发现任何候选孔洞，跳过深度分析。")
-        
-    else:
-        print("\n*** 最终结果: 无法加载STL文件，无法进行分析。 ***")
     
 
     end_time = time.time()
     elapsed_time = end_time - start_time
     print(f"\n总耗时: {elapsed_time:.2f} 秒")
     # 最后可视化整个网格并根据连通域着色（如果需要）
-    colored_mesh = assign_colors_to_mesh(original_mesh, all_regions)
+    colored_mesh = assign_colors_to_mesh(original_mesh_o3d, all_regions)
     o3d.visualization.draw_geometries([colored_mesh], mesh_show_wireframe=True, mesh_show_back_face=False)
-    # 如果你想使用 assign_colors_to_region 来突出显示检测到孔洞的区域，可以这样做：
-    # colored_mesh = assign_colors_to_region(original_mesh, all_regions, hole_region_ids)
     
-    # vis = o3d.visualization.Visualizer()
-    # vis.create_window()
-    # vis.add_geometry(colored_mesh)
-    # render_option = vis.get_render_option()
-    # render_option.mesh_show_wireframe = True  # 显示线框
-    # render_option.mesh_show_back_face = False # 不显示背面
-    # vis.run()
-    # vis.destroy_window()
 
 # --- 主程序入口 ---
 def visualize_all_region_boundaries():
     #用来检查get_region_boundary_as_lines_3d函数是否能正确提取边界线并可视化
-    STL_path = r"D:\Code\Test_SAMPLE\Slope.stl"
+    STL_path = r"D:\Code\Test_SAMPLE\hole_on_slope.stl"
 
     start_time = time.time()
     original_mesh = None
@@ -1499,7 +1275,7 @@ def visualize_all_region_boundaries():
     print("--- 2D子图可视化完成 ---")
     plt.tight_layout()
     plt.show()
-def visualize_all_region_slices(stl_file_path=r"D:\Code\Test_SAMPLE\Slope.STL", slice_offset=0.0, show_boundary=True,log_file_path=None):
+def visualize_all_region_slices(stl_file_path=r"D:\Code\Test_SAMPLE\hole_on_slope.STL", slice_offset=0.0, show_boundary=True,log_file_path=None):
     """
     加载STL，找到所有连通域，对每个连通域进行一次切片，
     并将所有切片的2D线条（轮廓重建后）可视化在多个matplotlib子图中。
@@ -1518,43 +1294,7 @@ def visualize_all_region_slices(stl_file_path=r"D:\Code\Test_SAMPLE\Slope.STL", 
     original_mesh_o3d = None
     stl_mesh_for_analysis = None
     
-    if os.path.exists(stl_file_path):
-        try:
-            # 尝试加载 Open3D mesh 用于切片
-            original_mesh_o3d = o3d.io.read_triangle_mesh(stl_file_path)
-            logger.info("成功使用 Open3D 直接加载 STL 用于切片。")
-            if not original_mesh_o3d.has_triangle_normals():
-                original_mesh_o3d.compute_triangle_normals()
-            
-            # **关键修改**: 同时也加载 numpy-stl mesh 用于连通域分析
-            stl_mesh_for_analysis = mesh.Mesh.from_file(stl_file_path)
-            logger.info("成功使用 numpy-stl 加载 STL 用于连通域分析。")
-            
-        except Exception as e:
-            logger.info(f"Open3D 直接加载失败，原因: {e}")
-            try:
-                # 如果 Open3D 失败，尝试只用 numpy-stl
-                stl_mesh_for_analysis = mesh.Mesh.from_file(stl_file_path)
-                logger.info("成功使用 numpy-stl 加载 STL 用于连通域分析。")
-                
-                # 同时也尝试构建 Open3D mesh 用于切片
-                vertices_stl = stl_mesh_for_analysis.vectors.reshape(-1, 3)
-                unique_vertices, indices = np.unique(vertices_stl, axis=0, return_inverse=True)
-                triangles_indices = indices.reshape(-1, 3)
-
-                vertices_o3d = o3d.utility.Vector3dVector(unique_vertices)
-                triangles_o3d = o3d.utility.Vector3iVector(triangles_indices)
-                
-                original_mesh_o3d = o3d.geometry.TriangleMesh(vertices_o3d, triangles_o3d)
-                original_mesh_o3d.compute_triangle_normals()
-                logger.info("成功使用 numpy-stl 数据构建 Open3D mesh 用于切片。")
-                
-            except Exception as e2:
-                logger.error(f"使用 numpy-stl 加载也失败: {e2}")
-                return
-    else:
-        logger.error(f"❌ 未找到 STL 文件: {stl_file_path}")
-        return
+    original_mesh_o3d, stl_mesh_for_analysis = load_mesh(stl_file_path)
 
     # 2. 检查是否都成功加载了
     if original_mesh_o3d is None or stl_mesh_for_analysis is None:
@@ -1569,7 +1309,7 @@ def visualize_all_region_slices(stl_file_path=r"D:\Code\Test_SAMPLE\Slope.STL", 
 
     # 3. 对原始STL格式进行连通域生长分析
     all_regions = region_growing_find_all_surfaces(stl_mesh_for_analysis, angle_threshold_deg=1.0)
-    
+    all_regions = sorted(all_regions, key=lambda r: r['face_count'], reverse=True) # 按面数排序，方便后续处理
     if not all_regions:
         logger.info("❌ 未找到任何连通区域，退出。")
         return
@@ -1577,7 +1317,7 @@ def visualize_all_region_slices(stl_file_path=r"D:\Code\Test_SAMPLE\Slope.STL", 
     logger.info(f"--- 找到 {len(all_regions)} 个连通区域 ---")
 
     # 4. 动态确定子图网格布局 (例如，每行最多5个子图)
-    num_regions = len(all_regions)
+    num_regions = len(all_regions[:20])
     cols = min(5, num_regions) # 最多5列
     rows = (num_regions + cols - 1) // cols # 向上取整
     fig, axes = plt.subplots(rows, cols, figsize=(cols * 4, rows * 4)) # 每个子图大约4x4英寸
@@ -1742,184 +1482,298 @@ def visualize_all_region_slices(stl_file_path=r"D:\Code\Test_SAMPLE\Slope.STL", 
     plt.tight_layout()
     plt.show()
     plt.close(fig)
-def debug_visualize_single_region_slice(stl_file_path, region_id=0, slice_offset=0.0, try_reverse_normal=True):
+
+def visualize_hole_candidate_regions(stl_file_path=r"D:\Code\Test_SAMPLE\Slope.STL", 
+                                   slice_offset=0.0, 
+                                   show_boundary=True,
+                                   use_boundary_filtering=True):
     """
-    全面调试：对第 N 个连通域进行切片，详细检查法向量和切片原点。
+    专门针对检测到孔洞的区域进行切片和可视化，突出显示这些区域的特征。
     """
-    print(f"\n=== 全面调试区域 #{region_id} 的切片 ===")
-    
-    # 1. 加载
-    mesh_o3d = o3d.io.read_triangle_mesh(stl_file_path)
-    if not mesh_o3d.has_triangle_normals():
-        mesh_o3d.compute_triangle_normals()
-    stl_mesh = mesh.Mesh.from_file(stl_file_path)
-    print(f"  模型顶点: {len(mesh_o3d.vertices)}, 面: {len(mesh_o3d.triangles)}")
+    # 1. 加载STL并找到所有连通域
+    original_mesh_o3d, stl_mesh_for_analysis = load_mesh(stl_file_path)
+    all_regions = region_growing_find_all_surfaces(stl_mesh_for_analysis, angle_threshold_deg=1.0)
+    all_regions = sorted(all_regions, key=lambda r: r['total_area'], reverse=True)
 
-    # 2. 找连通域
-    all_regions = region_growing_find_all_surfaces(stl_mesh, angle_threshold_deg=1.0)
-    if not all_regions:
-        print("❌ 未找到连通域")
+    # 2. 遍历所有区域，找出包含孔洞的候选区域
+    hole_candidate_regions = []
+    region_contour_data = []  # 存储区域ID和对应的轮廓数据
+    
+    print(f"总共找到 {len(all_regions)} 个连通区域，开始筛选包含孔洞的区域...")
+    
+    for region in all_regions[:10]:
+        region_face_indices = region['face_indices']
+        region_normal = -region['normal']
+        
+        # --- 计算区域的质心作为基准平面原点 ---
+        region_vertices_set = set()
+        for face_idx in region_face_indices:
+            face_tri = stl_mesh_for_analysis.vectors[face_idx]
+            for vertex in face_tri:
+                region_vertices_set.add(tuple(vertex))
+        region_vertices_array = np.array(list(region_vertices_set))
+        base_origin = np.mean(region_vertices_array, axis=0)
+        # ----------------------------------------
+        
+        current_origin = base_origin + region_normal * slice_offset
+        
+        # 获取连通域边界线
+        boundary_lines_3d = get_region_boundary_as_lines_3d_direct(stl_mesh_for_analysis, region_face_indices)
+        if not boundary_lines_3d:
+            continue
+        
+        # 获取切片线
+        slice_lines_3d, _ = slice_mesh_with_plane(original_mesh_o3d, region_normal, current_origin, faces_to_check=None)
+        
+        # 【关键修复】始终使用边界线和切片线来检测孔洞，但根据show_boundary决定最终显示
+        all_lines_for_detection = boundary_lines_3d + slice_lines_3d  # 始终包含边界用于检测
+        
+        if not all_lines_for_detection:
+            continue
+        
+        # 投影到2D（用于检测孔洞）
+        projected_lines_for_detection = project_lines_to_2d_with_basis(all_lines_for_detection, region_normal, current_origin)
+        
+        # 【改进的边界内过滤】
+        if use_boundary_filtering and slice_lines_3d:
+            # 分离边界线和切片线
+            boundary_count = len(boundary_lines_3d)
+            boundary_lines_2d = projected_lines_for_detection[:boundary_count]
+            slice_lines_2d = projected_lines_for_detection[boundary_count:]
+            
+            # 构建边界区域，使用缓冲区来处理精度问题
+            boundary_polygons = []
+            for line_2d in boundary_lines_2d:
+                if len(line_2d.coords) >= 3:
+                    try:
+                        coords = list(line_2d.coords)
+                        # 检查是否闭合，不闭合则闭合
+                        if coords[0] != coords[-1]:
+                            coords.append(coords[0])
+                        
+                        if len(coords) >= 3:
+                            # 创建多边形并稍微扩展以容忍精度误差
+                            polygon = Polygon(coords)
+                            if polygon.is_valid and polygon.area > 1e-8:
+                                # 添加小缓冲区来处理精度问题
+                                buffered_polygon = polygon.buffer(1e-6, join_style=2)  # round join
+                                if buffered_polygon.is_valid:
+                                    boundary_polygons.append(buffered_polygon)
+                                else:
+                                    boundary_polygons.append(polygon)  # 回退到原始多边形
+                    except Exception as e:
+                        print(f"构建边界多边形时出错: {e}")
+                        continue
+            
+            if boundary_polygons:
+                # 合并边界多边形
+                try:
+                    if len(boundary_polygons) == 1:
+                        combined_boundary = boundary_polygons[0]
+                    else:
+                        combined_boundary = unary_union(boundary_polygons)
+                    
+                    # 使用点在多边形内的方法来判断线段是否在边界内
+                    filtered_slice_lines_2d = []
+                    for line_2d in slice_lines_2d:
+                        coords = list(line_2d.coords)
+                        
+                        # 检查线段的关键点是否在边界内
+                        points_inside = 0
+                        total_points = len(coords)
+                        
+                        for coord in coords:
+                            point = Point(coord)
+                            if combined_boundary.contains(point) or combined_boundary.touches(point):
+                                points_inside += 1
+                        
+                        # 如果大部分点都在边界内，则保留该线段
+                        if points_inside / total_points > 0.5:  # 超过一半的点在边界内
+                            filtered_slice_lines_2d.append(line_2d)
+                        else:
+                            # 更精细的检查：检查线段中心点
+                            if total_points > 0:
+                                center_point = Point(coords[total_points // 2])
+                                if combined_boundary.contains(center_point) or combined_boundary.touches(center_point):
+                                    filtered_slice_lines_2d.append(line_2d)
+                    
+                    # 用于检测的完整线：边界线 + 过滤后的切片线
+                    detection_projected_lines = boundary_lines_2d + filtered_slice_lines_2d
+                except Exception as e:
+                    print(f"边界过滤过程中出错，使用原始投影: {e}")
+                    detection_projected_lines = projected_lines_for_detection
+            else:
+                # 如果无法构建边界多边形，使用原始投影
+                detection_projected_lines = projected_lines_for_detection
+        else:
+            # 不需要过滤的情况
+            detection_projected_lines = projected_lines_for_detection
+        
+        # 基于检测用的线进行轮廓重建和孔洞检测
+        processed_detection_lines = []
+        boundary_count_in_proj = len(boundary_lines_3d)
+        
+        for j, line_2d in enumerate(detection_projected_lines):
+            if j < boundary_count_in_proj:
+                # 边界线用较大容差强制闭合
+                closed_line = force_close_line(line_2d, tolerance=1e-3)
+                processed_detection_lines.append(closed_line)
+            else:
+                # 切片线用较小容差
+                processed_detection_lines.append(force_close_line(line_2d, tolerance=1e-6))
+        
+        # 轮廓重建（用于检测）
+        detection_contour_result = reconstruct_2d_contours(processed_detection_lines, tolerance=0.01, min_area=0.0001)
+        
+        # 检查是否存在孔洞（内部环）- 这一步不应该受show_boundary影响
+        has_holes = any(len(poly.interiors) > 0 for poly in detection_contour_result['polygons'])
+        
+        if has_holes:
+            # 现在根据show_boundary参数准备显示用的数据
+            if show_boundary:
+                display_lines_3d = boundary_lines_3d + slice_lines_3d
+            else:
+                display_lines_3d = slice_lines_3d
+                
+            if display_lines_3d:
+                # 投影用于显示的线
+                display_projected_lines = project_lines_to_2d_with_basis(display_lines_3d, region_normal, current_origin)
+                
+                # 处理显示用的线
+                processed_display_lines = []
+                display_boundary_count = len(boundary_lines_3d) if show_boundary else 0
+                
+                for j, line_2d in enumerate(display_projected_lines):
+                    if j < display_boundary_count:
+                        # 边界线用较大容差强制闭合
+                        closed_line = force_close_line(line_2d, tolerance=1e-3)
+                        processed_display_lines.append(closed_line)
+                    else:
+                        # 切片线用较小容差
+                        processed_display_lines.append(force_close_line(line_2d, tolerance=1e-6))
+                
+                # 轮廓重建（用于显示）
+                display_contour_result = reconstruct_2d_contours(processed_display_lines, tolerance=0.01, min_area=0.0001)
+                
+                hole_candidate_regions.append(region)
+                region_contour_data.append({
+                    'region_id': region['id'],
+                    'contour_result': display_contour_result,  # 使用显示用的结果
+                    'region_info': region,
+                    'has_holes': True,
+                    'hole_count': sum(len(poly.interiors) for poly in display_contour_result['polygons'])  # 实际显示的孔数
+                })
+    
+    print(f"检测到 {len(hole_candidate_regions)} 个包含孔洞的候选区域。")
+    
+    if not hole_candidate_regions:
+        print("没有找到包含孔洞的区域。")
         return
-    region = all_regions[region_id]
-    region_face_indices = region['face_indices']
-    original_normal = region['normal'].copy() # 保存原始法向量
-
-    print(f"  选中区域 #{region['id']}: {region['face_count']} 个面")
-    print(f"  原始法向量: {original_normal}")
-    print(f"  原始法向量长度: {np.linalg.norm(original_normal)}")
-
-    # --- DEBUG: 检查区域内面法向量的一致性 ---
-    face_normals_in_region = stl_mesh.normals[region_face_indices]
-    dot_products = [np.dot(n, original_normal) for n in face_normals_in_region]
-    mean_dot = np.mean(dot_products)
-    std_dot = np.std(dot_products)
-    print(f"  区域内面法向量与平均法向量的点积: Mean={mean_dot:.4f}, Std={std_dot:.4f}")
-    if abs(mean_dot) < 0.9: # 如果平均点积远小于 1，说明方向很分散
-        print("  ⚠️ 区域内面法向量方向差异较大，平均法向量可能不可靠。")
-    # --- END DEBUG ---
-
-    # 3. 计算质心（用顶点）
-    vertices_set = set()
-    for idx in region_face_indices:
-        tri = stl_mesh.vectors[idx]
-        for v in tri:
-            vertices_set.add(tuple(v))
-    vertices_arr = np.array(list(vertices_set))
-    base_origin = np.mean(vertices_arr, axis=0)
-    print(f"  区域质心: {base_origin}")
-
-    # 4. 定义切片平面（使用原始法向量）
-    plane_normal = original_normal
-    current_origin = base_origin + plane_normal * slice_offset
-    print(f"  切片偏移: {slice_offset} mm")
-    print(f"  切片原点: {current_origin}")
-    print(f"  切片平面法向量 (原始): {plane_normal}")
-
-    # 5. 尝试原始法向量切片
-    print("\n--- 尝试使用原始法向量切片 ---")
-    slice_lines_3d_orig, _ = slice_mesh_with_plane(
-        mesh_o3d, 
-        plane_normal, 
-        current_origin,
-        faces_to_check=None
-    )
-    print(f"  原始法向量 - slice_lines_3d 长度: {len(slice_lines_3d_orig)}")
-
-    # 6. 如果原始法向量失败，且允许尝试反转
-    slice_lines_3d_reversed = []
-    if len(slice_lines_3d_orig) == 0 and try_reverse_normal:
-        print("\n--- 原始法向量失败，尝试反转法向量切片 ---")
-        reversed_normal = -plane_normal
-        reversed_current_origin = base_origin + reversed_normal * slice_offset # 原点计算也要用新法向量
-        print(f"  切片平面法向量 (反转): {reversed_normal}")
-        print(f"  切片原点 (反转法向量下): {reversed_current_origin}")
-        
-        slice_lines_3d_reversed, _ = slice_mesh_with_plane(
-            mesh_o3d, 
-            reversed_normal, 
-            reversed_current_origin,
-            faces_to_check=None
-        )
-        print(f"  反转法向量 - slice_lines_3d 长度: {len(slice_lines_3d_reversed)}")
-
-    # 7. 尝试不同的偏移量（如果初始偏移失败）
-    best_lines = slice_lines_3d_orig
-    used_normal = plane_normal
-    used_offset = slice_offset
-    if len(best_lines) == 0:
-        best_lines = slice_lines_3d_reversed
-        used_normal = -plane_normal if len(slice_lines_3d_reversed) > 0 else plane_normal
-        used_offset = slice_offset # Keep offset same for now, just changed normal
-        
-    if len(best_lines) == 0:
-        print("\n--- 两种法向量（原始和反转）都失败，尝试不同的偏移量 ---")
-        offsets_to_try = [0.0, 0.5, -0.5, 1.0, -1.0, 2.0, -2.0] # Add more if needed
-        normals_to_try = [plane_normal, -plane_normal] if try_reverse_normal else [plane_normal]
-        
-        for norm in normals_to_try:
-            for off in offsets_to_try:
-                print(f"    尝试法向量 {norm}, 偏移量 {off}...")
-                temp_origin = base_origin + norm * off
-                temp_lines, _ = slice_mesh_with_plane(
-                    mesh_o3d, 
-                    norm, 
-                    temp_origin,
-                    faces_to_check=None
-                )
-                if len(temp_lines) > 0:
-                    print(f"      ✅ 找到线条！法向量: {norm}, 偏移: {off}, 线条数: {len(temp_lines)}")
-                    best_lines = temp_lines
-                    used_normal = norm
-                    used_offset = off
-                    break # Found one that works, stop searching
-            if len(best_lines) > 0:
-                 break # Found one that works, stop searching
-
-    # 8. 最终结果判断
-    if len(best_lines) == 0:
-        print("\n❌ 即使尝试了反转法向量和不同偏移量，仍未找到任何切片线条。")
-        print("    请检查:")
-        print("    - STL 文件本身是否有体积（不是空壳或只有表面）？")
-        print("    - `slice_mesh_with_plane` 函数的实现是否正确？")
-        print("    - `region_growing_find_all_surfaces` 找到的区域是否在模型的边缘或角落？")
-        # Draw empty plot
-        fig, ax = plt.subplots(1, 1, figsize=(6, 6))
-        ax.set_title(f"Region #{region_id} - No Slice Lines Found\n(Normal: {used_normal}, Offset: {used_offset})")
-        ax.axis('equal')
-        ax.grid(True)
-        plt.show()
+    
+    # 3. 可视化所有包含孔洞的区域
+    draw_2d_lines_with_candidates(region_contour_data, show_boundary=show_boundary, 
+                                 title=f"Hole Candidate Regions (Offset: {slice_offset}mm)")
+    print(f"连通域总数：{len(all_regions)}，包含孔洞的候选区域数：{len(hole_candidate_regions)}。")
+def draw_2d_lines_with_candidates(region_contour_data, show_boundary=True, title="Hole Candidate Regions"):
+    """
+    专门绘制包含孔洞的区域的2D轮廓
+    """
+    import matplotlib.pyplot as plt
+    from matplotlib.collections import LineCollection
+    
+    nums = len(region_contour_data)
+    if nums == 0:
+        print("没有数据可绘制。")
         return
-
-    print(f"\n✅ 找到有效切片线条！使用法向量: {used_normal}, 偏移量: {used_offset}")
-    print(f"  切片线条数: {len(best_lines)}")
-
-    # 9. 后续处理（投影、可视化等）
-    # 计算最终使用的 origin
-    final_origin = base_origin + used_normal * used_offset
     
-    projected_2d = project_lines_to_2d_with_basis(best_lines, used_normal, final_origin)
-    print(f"  投影后线段数: {len(projected_2d)}")
-
-    processed_2d = [force_close_line(line, tolerance=1e-4) for line in projected_2d]
-    contour_res = reconstruct_2d_contours(processed_2d, tolerance=0.01, min_area=1e-4)
-    polygons = contour_res['polygons']
-    print(f"  重建多边形数: {len(polygons)}")
-
-    fig, ax = plt.subplots(1, 1, figsize=(6, 6))
-    segments = []
-    colors = []
-
-    for poly in polygons:
-        ext = np.array(list(poly.exterior.coords))
-        segments.append(ext)
-        colors.append('green')
-
-        for hole in poly.interiors:
-            h = np.array(list(hole.coords))
-            segments.append(h)
-            colors.append('red')
-
-    if segments:
-        lc = LineCollection(segments, colors=colors, linewidths=2, alpha=0.8)
-        ax.add_collection(lc)
-
-    ax.set_aspect('equal')
-    ax.grid(True, linestyle='--', alpha=0.5)
-    ax.set_title(f"Region #{region['id']} Slice\nNormal: {used_normal}, Offset: {used_offset:.2f}mm\nLines: {len(best_lines)}, Polygons: {len(polygons)}")
+    cols = min(5, nums)  # 最多5列
+    rows = (nums + cols - 1) // cols  # 向上取整
     
-    all_x = [p[0] for seg in segments for p in seg]
-    all_y = [p[1] for seg in segments for p in seg]
-    if all_x and all_y:
-        margin = max(max(all_x)-min(all_x), max(all_y)-min(all_y)) * 0.1
-        ax.set_xlim(min(all_x)-margin, max(all_x)+margin)
-        ax.set_ylim(min(all_y)-margin, max(all_y)+margin)
+    # 创建子图
+    fig, axes = plt.subplots(rows, cols, figsize=(cols * 4, rows * 4))
+    
+    # 处理单个子图或单行子图的情况
+    if nums == 1:
+        axes = [axes] if hasattr(axes, '__iter__') else [axes]
+    elif rows == 1:
+        if cols > 1:
+            axes = axes if hasattr(axes, '__iter__') else [axes]
+        else:
+            axes = [axes] if hasattr(axes, '__iter__') else [axes]
     else:
-        ax.set_xlim(-1, 1)
-        ax.set_ylim(-1, 1)
-
+        axes = axes.flatten() if hasattr(axes, 'flatten') else [axes]
+    
+    print(f"准备绘制 {nums} 个包含孔洞的区域...")
+    
+    # 遍历每个区域的数据进行绘制
+    for i, region_data in enumerate(region_contour_data):
+        contour_result = region_data['contour_result']
+        region_id = region_data['region_id']
+        hole_count = region_data['hole_count']
+        
+        ax = axes[i]
+        ax_segments = []
+        ax_colors = []
+        ax_linewidths = []
+        
+        # 绘制多边形的外边界 (轮廓重建后的结果)
+        for poly in contour_result['polygons']:
+            # 绘制外边界
+            exterior_coords = np.array(list(poly.exterior.coords))
+            ax_segments.append(exterior_coords)
+            ax_colors.append('green')  # 重建的外边界用绿色
+            ax_linewidths.append(2.0)
+            
+            # 绘制多边形的孔洞边界 (轮廓重建后的结果)
+            for j, interior_ring in enumerate(poly.interiors):
+                interior_coords = np.array(list(interior_ring.coords))
+                ax_segments.append(interior_coords)
+                ax_colors.append('black')  # 孔洞边界用黑色
+                ax_linewidths.append(1.5)
+        
+        # 绘制未能闭合的线条 (轮廓重建后剩余的线条)
+        for line in contour_result['lines']:
+            coords = np.array(line.coords)
+            if len(coords) >= 2:
+                ax_segments.append(coords)
+                ax_colors.append('gray')  # 未闭合线条用灰色
+                ax_linewidths.append(1.0)
+        
+        if ax_segments:
+            # 创建LineCollection并添加到子图
+            lc = LineCollection(ax_segments, colors=ax_colors, linewidths=ax_linewidths, alpha=0.8)
+            ax.add_collection(lc)
+            
+            # 设置子图标题，包含区域信息和孔洞数量
+            content_desc = "Bound+Slice" if show_boundary else "Slice Only"
+            ax.set_title(f'Region {region_id}\n(H:{hole_count} holes)')
+            ax.grid(True, linestyle='--', alpha=0.6)
+            ax.set_aspect('equal')
+            
+            # 设置坐标轴范围，使其更紧凑
+            all_x = [p[0] for seg in ax_segments for p in seg]
+            all_y = [p[1] for seg in ax_segments for p in seg]
+            if all_x and all_y:
+                margin = max(max(all_x) - min(all_x), max(all_y) - min(all_y)) * 0.1
+                ax.set_xlim(min(all_x) - margin, max(all_x) + margin)
+                ax.set_ylim(min(all_y) - margin, max(all_y) + margin)
+        else:
+            # 如果没有线段，也隐藏坐标轴
+            ax.set_title(f'Region {region_id} (No Result)')
+            ax.axis('off')
+        
+        print(f"  绘制区域 {region_id}: {hole_count} 个孔洞")
+    
+    # 隐藏多余的子图
+    for j in range(len(region_contour_data), len(axes)):
+        axes[j].axis('off')
+    
+    # 设置总标题
+    plt.suptitle(f'{title} (Total: {nums} regions with holes)', fontsize=14)
     plt.tight_layout()
     plt.show()
-    print("✅ 可视化完成。")
+    plt.close(fig)
+     
 
 def generate_region(mesh):
     all_regions = region_growing_find_all_surfaces(mesh, angle_threshold_deg=1.0)
@@ -2106,7 +1960,7 @@ def analyze_holes_in_all_region_slices(stl_file_path=r"D:\Code\Test_SAMPLE\Slope
                 print(f"      孔面积: {[f'{a:.4f}' for a in hole['hole_areas']]}")
                 print(f"      外边界点数: {hole['exterior_coords_count']}, 内边界点数: {hole['interior_coords_counts']}")
 
-def analyze_holes(stl_file_path=r"D:\Code\Test_SAMPLE\Slope.STL", slice_offset=0.0, log_file_path=None,visualize_on=True, estimate_depths=False):
+def analyze_holes(stl_file_path=r"D:\Code\Test_SAMPLE\Slope.STL", slice_offset=0.0, log_file_path=None,visualize_on=True, estimate_depths=False,use_boundary_filtering=True):
     """
     这是一个更简化的版本，专注于分析所有连通域切片中的孔洞情况，并打印结果。
     """
@@ -2129,8 +1983,15 @@ def analyze_holes(stl_file_path=r"D:\Code\Test_SAMPLE\Slope.STL", slice_offset=0
     #开始切片
     for i, region in enumerate(all_regions):
         logger.info(f"  正在处理区域 #{region['id']} (面数: {region['face_count']}, 面积: {region['total_area']:.2f})")
-        region_face_indices = region['face_indices']
         region_normal = -region['normal']
+        is_parallel, parallel_axis = is_parallel_to_axis_planes(region_normal)
+        
+        if is_parallel:
+            logger.info(f"      -> 区域 #{region['id']} 法向量平行于坐标轴平面，跳过此区域 (法向量: {region_normal})")
+            print(f"      -> 区域 #{region['id']} 法向量平行于坐标轴平面，跳过此区域")
+            continue  # 跳过此区域
+        region_face_indices = region['face_indices']
+        
         # --- 计算区域的质心作为基准平面原点 ---
         region_vertices_set = set()
         for face_idx in region_face_indices:
@@ -2140,13 +2001,31 @@ def analyze_holes(stl_file_path=r"D:\Code\Test_SAMPLE\Slope.STL", slice_offset=0
         region_vertices_array = np.array(list(region_vertices_set))
         base_origin = np.mean(region_vertices_array, axis=0)
         # ----------------------------------------
+        boundary_lines_3d = get_region_boundary_as_lines_3d_direct(stl_mesh_for_analysis, region_face_indices)
         current_origin = base_origin + region_normal * slice_offset
         slice_lines_3d, _ = slice_mesh_with_plane(original_mesh_o3d, region_normal, current_origin, faces_to_check=None)
         if not slice_lines_3d:
             logger.debug(f"      -> 区域 #{region['id']} 切片结果为空，无孔洞分析。")
             continue # 跳过此区域
-
+        
         projected_lines_2d,u,v,n= project_lines_to_2d_with_basis(slice_lines_3d, region_normal, current_origin, return_basis=True)
+        
+        if use_boundary_filtering and boundary_lines_3d and slice_lines_3d:
+            boundary_count = len(boundary_lines_3d)
+            boundary_lines_2d = projected_lines_2d[:boundary_count]
+            slice_lines_2d = projected_lines_2d[boundary_count:]
+            
+            # 过滤切片线
+            filtered_projected_lines_2d = filter_lines_by_boundary(
+                projected_lines_2d, 
+                boundary_lines_2d, 
+                slice_lines_2d
+            )
+        else:
+            # 不过滤或没有边界线，使用原始投影
+            filtered_projected_lines_2d = projected_lines_2d
+        
+        
         processed_lines_2d = [force_close_line(line, tolerance=1e-4) for line in projected_lines_2d]
         resolution = 0.01
         contour_result = reconstruct_2d_contours(processed_lines_2d, tolerance=resolution, min_area=resolution**2)
@@ -2356,131 +2235,7 @@ def analyze_holes(stl_file_path=r"D:\Code\Test_SAMPLE\Slope.STL", slice_offset=0
         # print("   3D可视化窗口已关闭。")
         # logger.info("  -> 3D可视化窗口已关闭。")    
 
-# def visualize_holes_with_transparency(
-#     stl_file_path: str,
-#     original_mesh_o3d: o3d.geometry.TriangleMesh,
-#     sorted_regions_with_holes: list,
-#     estimate_depths: bool,
-#     draw_hole_bounding_box_func # Pass the draw_hole_bounding_box function as an argument
-# ):
-#     """
-#     Uses trimesh to visualize the STL model with transparency,
-#     highlighting specific regions, drawing bounding boxes, and showing the coordinate frame.
 
-#     Args:
-#         stl_file_path (str): Path to the original STL file.
-#         original_mesh_o3d (o3d.geometry.TriangleMesh): The original Open3D mesh object.
-#         sorted_regions_with_holes (list): List of region details containing face indices and hole info.
-#         estimate_depths (bool): Whether to draw bounding boxes.
-#         draw_hole_bounding_box_func (callable): The function to draw bounding boxes (from your existing code).
-#     """
-#     original_mesh = original_mesh_o3d
-#     original_mesh.compute_vertex_normals() # Ensure normals are computed for proper lighting
-
-#     # --- Define base color for the main model (Gray Wireframe) ---
-#     base_model_color = [0.7, 0.7, 0.7] # Light gray for the main model wireframe
-
-#     # --- Create LineSet for the base model (simulating transparency) ---
-#     base_model_lines = o3d.geometry.LineSet.create_from_triangle_mesh(original_mesh)
-#     base_model_lines.paint_uniform_color(base_model_color)
-
-#     # --- Create LineSet for highlighted regions ---
-#     # We need to extract the faces belonging to the highlighted regions
-#     all_face_indices_set = set(range(len(np.asarray(original_mesh.triangles))))
-#     highlighted_face_indices_all = set()
-#     for detail in sorted_regions_with_holes:
-#          highlighted_face_indices_all.update(detail['region_face_indices'])
-
-#     # Create a mask for highlighted faces
-#     highlight_mask = np.zeros(len(np.asarray(original_mesh.triangles)), dtype=bool)
-#     highlight_mask[list(highlighted_face_indices_all)] = True
-
-#     # Extract the submesh geometry (vertices and faces) for highlighted parts
-#     if np.any(highlight_mask):
-#         # Get all unique vertices involved in highlighted faces
-#         highlighted_triangle_indices = np.where(highlight_mask)[0]
-#         highlighted_triangles = np.asarray(original_mesh.triangles)[highlight_mask]
-#         unique_vertex_indices = np.unique(highlighted_triangles.flatten())
-        
-#         # Create a mapping from old vertex indices to new ones for the submesh
-#         old_to_new_v_map = {old_idx: new_idx for new_idx, old_idx in enumerate(unique_vertex_indices)}
-        
-#         # Get the new vertices and faces for the submesh
-#         submesh_vertices = o3d.utility.Vector3dVector(np.asarray(original_mesh.vertices)[unique_vertex_indices])
-#         new_triangle_indices = [[old_to_new_v_map[old_idx] for old_idx in triangle] for triangle in highlighted_triangles]
-#         submesh_triangles = o3d.utility.Vector3iVector(new_triangle_indices)
-        
-#         # Create the submesh object
-#         submesh = o3d.geometry.TriangleMesh(submesh_vertices, submesh_triangles)
-#         submesh.compute_vertex_normals() # Compute normals for the submesh too
-#         offset_distance = 0.01 # Small offset, adjust as needed
-#         # Create LineSet for the highlighted submesh
-#         highlight_lines = o3d.geometry.LineSet.create_from_triangle_mesh(submesh)
-#         highlight_lines.paint_uniform_color([1.0, 1.0, 0.0]) # Bright yellow for highlights
-
-#         print(f"   -> 高亮子网格线集创建完成，包含 {len(highlight_lines.lines)} 条线。") # Debug Print
-#         logging.getLogger().info(f"   -> 高亮子网格线集创建完成，包含 {len(highlight_lines.lines)} 条线。") # Debug Log
-    
-#     else:
-#         highlight_lines = None # No highlights to add
-#         print("   -> 没有找到需要高亮的面片。") # Debug Print
-#         logging.getLogger().info("   -> 没有找到需要高亮的面片。") # Debug Log
-
-#     # --- Create Bounding Box LineSets ---
-#     bbox_geometries = []
-#     if estimate_depths:
-#         for detail in sorted_regions_with_holes:
-#             if 'estimated_depth' in detail and detail['estimated_depth'] > 0:
-#                 if detail['holes']:
-#                     hole_poly = detail['holes'][0]['poly_object']
-#                     bbox_lines_o3d = draw_hole_bounding_box_func(
-#                         region_info=detail,
-#                         initial_slice_offset=detail['slice_offset_used'],
-#                         estimated_depth=detail['estimated_depth'],
-#                         hole_polygon=hole_poly,
-#                         color=[1.0, 0.0, 0.0] # Red for bounding boxes
-#                     )
-#                     if bbox_lines_o3d:
-#                         bbox_geometries.append(bbox_lines_o3d)
-
-#     # --- Create Coordinate Frame ---
-#     # Get the bounding box of the original mesh to determine a good size for the frame
-#     bbox_min = original_mesh.get_min_bound()
-#     bbox_max = original_mesh.get_max_bound()
-#     diag_length = np.linalg.norm(bbox_max - bbox_min)
-#     frame_size = max(diag_length * 0.1, 1.0) # Make frame 10% of diagonal length, minimum 1 unit
-#     origin = [(bbox_min[0] + bbox_max[0]) / 2, (bbox_min[1] + bbox_max[1]) / 2, bbox_min[2]] # Place at bottom center
-#     coord_frame = o3d.geometry.TriangleMesh.create_coordinate_frame(size=frame_size, origin=origin)
-
-#     # --- Setup and Run Open3D Visualizer ---
-#     vis = o3d.visualization.Visualizer()
-#     vis.create_window(window_name="STL Model with Holes Highlighted (Wireframe View)")
-
-#     # Get render options
-#     render_opt = vis.get_render_option()
-#     # Set background color (optional, light gray here)
-#     render_opt.background_color = np.array([0.9, 0.9, 0.9])
-#     # Set line width for better visibility of wireframes
-#     render_opt.line_width = 2.0 # Adjust thickness as needed
-
-#     # Add geometries to the visualizer
-#     vis.add_geometry(base_model_lines) # Add transparent/base model wireframe
-#     if highlight_lines:
-#         vis.add_geometry(highlight_lines) # Add highlighted region wireframe
-#     for geom in bbox_geometries:
-#         vis.add_geometry(geom) # Add bounding box lines
-#     vis.add_geometry(coord_frame) # Add coordinate frame
-
-#     print("   3D可视化窗口已打开。您可以旋转、缩放和平移来查看模型。")
-#     print("   关闭窗口以结束程序。")
-#     logging.getLogger().info("   3D可视化窗口已打开。")
-
-#     # Run the visualizer
-#     vis.run()
-#     vis.destroy_window()
-
-#     print("   3D可视化窗口已关闭。")
-#     logging.getLogger().info("   3D可视化窗口已关闭。")
 def visualize_holes_with_transparency(
     stl_file_path: str,
     original_mesh_o3d: o3d.geometry.TriangleMesh,
@@ -2816,333 +2571,6 @@ def estimate_hole_depth(original_mesh_o3d, stl_mesh_for_analysis, region_info, i
     print(f"  已达到最大探测深度 {max_depth:.3f}，未找到底部。")
     return max_depth # 或者返回 -1 表示未找到
  
-def estimate_hole_depth2(original_mesh_o3d, stl_mesh_for_analysis, region_info, initial_slice_offset, 
-                       max_depth=10, step_size=0.05, xy_tolerance=0.1, area_tolerance=0.1,stl_path=None,):
-    """
-    完全基于SVG匹配逻辑的深度估算
-    - 不使用面积下降判断
-    - 只用形状和位置匹配
-    """
-
-
-    region_normal = region_info['region_normal']
-    region_face_indices = region_info['region_face_indices']
-    max_depth = calculate_projection_length_along_normal(original_mesh_o3d, region_normal)
-    print(f"  根据模型投影计算的最大探测深度: {max_depth:.3f}")
-    
-    # --- 计算初始孔口特征 ---
-    region_vertices_set = set()
-    for face_idx in region_face_indices:
-        face_tri = stl_mesh_for_analysis.vectors[face_idx]
-        for vertex in face_tri:
-            region_vertices_set.add(tuple(vertex))
-    region_vertices_array = np.array(list(region_vertices_set))
-    base_origin = np.mean(region_vertices_array, axis=0)
-
-    initial_origin = base_origin + region_normal * initial_slice_offset
-
-    initial_slice_lines_3d, _ = slice_mesh_with_plane(original_mesh_o3d, region_normal, initial_origin, faces_to_check=None)
-    if not initial_slice_lines_3d:
-        print("  警告：初始切片失败，无法估算深度。")
-        return 0.0
-
-    projected_initial_lines_2d = project_lines_to_2d_with_basis(initial_slice_lines_3d, region_normal, initial_origin)
-    processed_initial_lines_2d = [force_close_line(line, tolerance=1e-4) for line in projected_initial_lines_2d]
-    initial_contour_result = reconstruct_2d_contours(processed_initial_lines_2d, tolerance=0.01, min_area=0.01**2)
-    initial_polygons = initial_contour_result['polygons']
-
-    # --- 计算初始特征（类似SVG中的loop）---
-    initial_area = 0.0
-    initial_centroid = None
-    initial_bbox = None
-    
-    if initial_polygons:
-        for poly in initial_polygons:
-            try:
-                poly_area = poly.area
-                if poly_area > initial_area:
-                    initial_area = poly_area
-                    # 计算质心
-                    centroid_x = poly.centroid.x
-                    centroid_y = poly.centroid.y
-                    initial_centroid = (centroid_x, centroid_y)
-                    
-                    # 计算边界框
-                    bounds = poly.bounds  # (minx, miny, maxx, maxy)
-                    initial_bbox = (bounds[0], bounds[1], bounds[2], bounds[3])
-                    
-            except AttributeError:
-                continue
-    
-    if initial_area <= 0 or initial_centroid is None:
-        print(f"  警告：初始孔口特征无效")
-        return 0.0
-
-    print(f"  初始孔口: 面积={initial_area:.4f}, 质心=({initial_centroid[0]:.2f},{initial_centroid[1]:.2f})")
-
-    # --- 深度探测循环 ---
-    depth = 0.0
-    current_offset = initial_slice_offset + step_size
-    
-    # 存储历史切片特征（类似SVG中的所有loops）
-    slice_features_history = []
-    
-    # 初始特征作为参考
-    reference_feature = {
-        'centroid': initial_centroid,
-        'area': initial_area,
-        'bbox': initial_bbox,
-        'offset': initial_slice_offset,
-        'depth': 0.0
-    }
-
-    while depth < max_depth:
-        current_origin = base_origin + region_normal * current_offset
-
-        slice_lines_3d, _ = slice_mesh_with_plane(original_mesh_o3d, region_normal, current_origin, faces_to_check=None)
-
-        if not slice_lines_3d:
-            print(f"  在 offset={current_offset:.3f} 处切片为空，估算深度约为 {depth:.3f}")
-            return max(0, depth - step_size)
-
-        # --- 重复的投影和特征计算流程 ---
-        projected_lines_2d = project_lines_to_2d_with_basis(slice_lines_3d, region_normal, current_origin)
-        processed_lines_2d = [force_close_line(line, tolerance=1e-4) for line in projected_lines_2d]
-        contour_result = reconstruct_2d_contours(processed_lines_2d, tolerance=0.01, min_area=0.01**2)
-        polygons = contour_result['polygons']
-
-        current_area = 0.0
-        current_centroid = None
-        current_bbox = None
-        
-        if polygons:
-            for poly in polygons:
-                try:
-                    poly_area = poly.area
-                    if poly_area > current_area:
-                        current_area = poly_area
-                        centroid_x = poly.centroid.x
-                        centroid_y = poly.centroid.y
-                        current_centroid = (centroid_x, centroid_y)
-                        
-                        bounds = poly.bounds
-                        current_bbox = (bounds[0], bounds[1], bounds[2], bounds[3])
-                        
-                except AttributeError:
-                    continue
-
-        if current_centroid is not None:
-            # --- SVG风格的匹配逻辑 ---
-            current_feature = {
-                'centroid': current_centroid,
-                'area': current_area,
-                'bbox': current_bbox,
-                'offset': current_offset,
-                'depth': depth
-            }
-            
-            # 计算与初始特征的差异（类似SVG中的dist_xy和area_diff）
-            pos_distance = math.sqrt(
-                (current_centroid[0] - initial_centroid[0])**2 + 
-                (current_centroid[1] - initial_centroid[1])**2
-            )
-            
-            area_diff = abs(current_area - initial_area)
-            
-            # --- 核心判断：形状消失 vs 形状稳定 ---
-            
-            # 1. 形状几乎消失（面积接近0）→ 认为到底
-            if current_area < initial_area * 0.01:  # 面积小于初始的1%
-                print(f"  在 depth={depth:.3f} 处形状几乎消失（面积={current_area:.4f}），认为到底")
-                return depth
-            
-            # 2. 位置偏移过大 → 可能是不同孔或到达背面
-            if pos_distance > xy_tolerance * 2:  # 位置偏移超过容差的2倍
-                print(f"  在 depth={depth:.3f} 处位置偏移过大({pos_distance:.3f})，可能到达背面或不同孔")
-                # 返回上次还在匹配范围内的深度
-                if slice_features_history:
-                    return slice_features_history[-1]['depth']
-                return depth - step_size
-            
-            # 3. 形状持续稳定但面积开始回升 → 贯穿孔的标志
-            slice_features_history.append(current_feature)
-            if len(slice_features_history) >= 3:
-                # 检查最近3次的面积趋势
-                recent_areas = [f['area'] for f in slice_features_history[-3:]]
-                
-                # 面积先降后升（从孔底开始回升）
-                if (recent_areas[0] > recent_areas[1] and   # 面积下降
-                    recent_areas[1] < recent_areas[2] and   # 面积开始回升
-                    recent_areas[1] < initial_area * 0.2):  # 谷底面积很小
-                    print(f"  检测到面积先降后升模式，在 depth={slice_features_history[-2]['depth']:.3f} 确认为孔底")
-                    return slice_features_history[-2]['depth']
-        
-        depth += step_size
-        current_offset += step_size
-
-    print(f"  已达到最大探测深度 {max_depth:.3f}")
-    
-    # 如果一直没到底，返回最后一次有效匹配的深度
-    if slice_features_history:
-        return slice_features_history[-1]['depth']
-    return max_depth
-
-def estimate_hole_depth_with_svg_saving(original_mesh_o3d, stl_mesh_for_analysis, region_info, initial_slice_offset, 
-                                               max_depth=10, step_size=0.05, xy_tolerance=0.1, area_tolerance=0.1,
-                                               svg_output_base="D:/Code/svg/", stl_path=None, hole_id=1, region_id=1):
-    """
-    改进版带SVG保存功能的深度估算
-    使用多个终止条件：位置偏移、面积变化、形状消失
-    """
-    region_normal = region_info['region_normal']
-    region_face_indices = region_info['region_face_indices']
-    max_depth = calculate_projection_length_along_normal(original_mesh_o3d, region_normal)
-    print(f"  根据模型投影计算的最大探测深度: {max_depth:.3f}")
-    
-    # 提取STL名称
-    if stl_path:
-        stl_name = os.path.splitext(os.path.basename(stl_path))[0]
-    else:
-        stl_name = "unknown_model"
-    
-    # --- 计算初始孔口特征 ---
-    region_vertices_set = set()
-    for face_idx in region_face_indices:
-        face_tri = stl_mesh_for_analysis.vectors[face_idx]
-        for vertex in face_tri:
-            region_vertices_set.add(tuple(vertex))
-    region_vertices_array = np.array(list(region_vertices_set))
-    base_origin = np.mean(region_vertices_array, axis=0)
-
-    initial_origin = base_origin + region_normal * initial_slice_offset
-
-    initial_slice_lines_3d, _ = slice_mesh_with_plane(original_mesh_o3d, region_normal, initial_origin, faces_to_check=None)
-    if not initial_slice_lines_3d:
-        print("  警告：初始切片失败，无法估算深度。")
-        return 0.0
-
-    projected_initial_lines_2d, u_basis, v_basis, n_basis = project_lines_to_2d_with_basis(initial_slice_lines_3d, region_normal, initial_origin, return_basis=True)
-    processed_initial_lines_2d = [force_close_line(line, tolerance=1e-4) for line in projected_initial_lines_2d]
-    initial_contour_result = reconstruct_2d_contours(processed_initial_lines_2d, tolerance=0.01, min_area=0.01**2)
-    initial_polygons = initial_contour_result['polygons']
-
-    # --- 分析初始切片的内部环路特征 ---
-    initial_outer_area = 0.0
-    initial_inner_areas = []
-    initial_inner_centroids = []
-    
-    if initial_polygons:
-        for poly in initial_polygons:
-            try:
-                # 外边界面积
-                outer_area = poly.area
-                if outer_area > initial_outer_area:
-                    initial_outer_area = outer_area
-                
-                # 内部孔洞（环路）的面积和质心
-                for interior_ring in poly.interiors:
-                    inner_poly = Polygon(interior_ring.coords)
-                    inner_area = inner_poly.area
-                    if inner_area > 1e-6:  # 过滤掉太小的内部环路
-                        initial_inner_areas.append(inner_area)
-                        initial_inner_centroids.append((inner_poly.centroid.x, inner_poly.centroid.y))
-                        
-            except Exception as e:
-                print(f"      -> 警告：处理初始多边形时出错: {e}")
-                continue
-    
-    print(f"  初始切片: 外边界面积={initial_outer_area:.4f}, 内部环路数量={len(initial_inner_areas)}")
-    for i, (area, centroid) in enumerate(zip(initial_inner_areas, initial_inner_centroids)):
-        print(f"    内部环路 #{i+1}: 面积={area:.4f}, 质心=({centroid[0]:.2f},{centroid[1]:.2f})")
-
-    # --- 保存初始切片 ---
-    save_candicate_slice_to_svg(
-        initial_contour_result, u_basis, v_basis, initial_origin, 
-        initial_slice_offset, region_normal, svg_output_base, stl_name, hole_id, region_id
-    )
-
-    # --- 深度探测循环 ---
-    depth = 0.0
-    current_offset = initial_slice_offset + step_size
-    slice_count = 1
-
-    while depth < max_depth:
-        current_origin = base_origin + region_normal * current_offset
-
-        slice_lines_3d, _ = slice_mesh_with_plane(original_mesh_o3d, region_normal, current_origin, faces_to_check=None)
-
-        if not slice_lines_3d:
-            print(f"  在 offset={current_offset:.3f} 处切片为空，估算深度约为 {depth:.3f}")
-            return max(0, depth - step_size)
-
-        # --- 投影和重建 ---
-        projected_lines_2d, u_basis, v_basis, n_basis = project_lines_to_2d_with_basis(slice_lines_3d, region_normal, current_origin, return_basis=True)
-        processed_lines_2d = [force_close_line(line, tolerance=1e-4) for line in projected_lines_2d]
-        contour_result = reconstruct_2d_contours(processed_lines_2d, tolerance=0.01, min_area=0.01**2)
-        
-        # --- 保存当前切片 ---
-        save_candicate_slice_to_svg(
-            contour_result, u_basis, v_basis, current_origin, 
-            current_offset, region_normal, svg_output_base, stl_name, hole_id, region_id
-        )
-
-        # --- 分析当前切片的内部环路 ---
-        current_outer_area = 0.0
-        current_inner_areas = []
-        current_inner_centroids = []
-        current_interior_rings = []  # 保存内部环路的几何对象以便比较
-        
-        polygons = contour_result['polygons']
-        if polygons:
-            for poly in polygons:
-                try:
-                    # 外边界面积
-                    outer_area = poly.area
-                    if outer_area > current_outer_area:
-                        current_outer_area = outer_area
-                    
-                    # 内部环路
-                    for interior_ring in poly.interiors:
-                        inner_poly = Polygon(list(interior_ring.coords))
-                        inner_area = inner_poly.area
-                        if inner_area > 1e-6:  # 过滤掉太小的内部环路
-                            current_inner_areas.append(inner_area)
-                            current_inner_centroids.append((inner_poly.centroid.x, inner_poly.centroid.y))
-                            current_interior_rings.append(inner_poly)
-                            
-                except Exception as e:
-                    print(f"      -> 警告：处理当前多边形时出错: {e}")
-                    continue
-
-        # --- 终止条件判断 ---
-        print(f"    深度 {depth:.3f}mm: 外边界面积={current_outer_area:.4f}, 内部环路数量={len(current_inner_areas)}")
-        
-        # 如果内部环路数量显著减少或面积显著变化，可能是到达底部
-        if len(current_inner_areas) == 0 and len(initial_inner_areas) > 0:
-            print(f"  在 depth={depth:.3f} 处内部环路消失，认为到底")
-            return depth
-        
-        # 检查内部环路是否显著缩小或消失
-        significant_change = False
-        if current_inner_areas and initial_inner_areas:
-            avg_initial_inner_area = sum(initial_inner_areas) / len(initial_inner_areas)
-            avg_current_inner_area = sum(current_inner_areas) / len(current_inner_areas) if current_inner_areas else 0
-            
-            if avg_current_inner_area < avg_initial_inner_area * 0.1:  # 面积缩小到10%以下
-                print(f"  在 depth={depth:.3f} 处内部环路面积显著缩小({avg_current_inner_area:.4f} vs {avg_initial_inner_area:.4f})")
-                significant_change = True
-        
-        if significant_change or len(current_inner_areas) == 0:
-            print(f"  深度估算终止于 {depth:.3f}mm")
-            return depth
-
-        depth += step_size
-        current_offset += step_size
-        slice_count += 1
-
-    print(f"  已达到最大探测深度 {max_depth:.3f}")
-    return max_depth
-
 def estimate_hole_depth_with_svg_saving_and_multi_holes(original_mesh_o3d, stl_mesh_for_analysis, region_info, initial_slice_offset, 
                                                max_depth=10, step_size=0.05, xy_tolerance=0.1, area_tolerance=0.05,
                                                svg_output_base="D:/Code/svg/", stl_path=None, hole_id=1, region_id=1,
@@ -3213,7 +2641,7 @@ def estimate_hole_depth_with_svg_saving_and_multi_holes(original_mesh_o3d, stl_m
                             dx = center_x - existing_pos[0]
                             dy = center_y - existing_pos[1]
                             distance = math.sqrt(dx*dx + dy*dy)
-                            if distance < xy_tolerance * 0.5:  # 使用更严格的容差
+                            if distance < xy_tolerance :  # 使用更严格的容差
                                 is_duplicate = True
                                 break
                         
@@ -3235,36 +2663,36 @@ def estimate_hole_depth_with_svg_saving_and_multi_holes(original_mesh_o3d, stl_m
                             })
                 
                 # 如果没有内部环路，但外边界面积足够大，也作为一个潜在孔
-                if not poly.interiors and poly.area > 1e-4:
-                    centroid = poly.centroid
-                    center_x, center_y = centroid.x, centroid.y
+                # if not poly.interiors and poly.area > 1e-4:
+                #     centroid = poly.centroid
+                #     center_x, center_y = centroid.x, centroid.y
                     
-                    # 检查是否与已有位置重复
-                    is_duplicate = False
-                    for existing_pos in unique_positions:
-                        dx = center_x - existing_pos[0]
-                        dy = center_y - existing_pos[1]
-                        distance = math.sqrt(dx*dx + dy*dy)
-                        if distance < xy_tolerance * 0.5:
-                            is_duplicate = True
-                            break
+                #     # 检查是否与已有位置重复
+                #     is_duplicate = False
+                #     for existing_pos in unique_positions:
+                #         dx = center_x - existing_pos[0]
+                #         dy = center_y - existing_pos[1]
+                #         distance = math.sqrt(dx*dx + dy*dy)
+                #         if distance < xy_tolerance * 0.5:
+                #             is_duplicate = True
+                #             break
                     
-                    if not is_duplicate:
-                        unique_positions.append((center_x, center_y))
-                        potential_holes.append({
-                            'id': f"hole_{len(potential_holes)+1}",
-                            'initial_position': [center_x, center_y, initial_slice_offset],
-                            'initial_shape': list(poly.exterior.coords),
-                            'initial_area': poly.area,
-                            'current_position': [center_x, center_y, initial_slice_offset],
-                            'current_area': poly.area,
-                            'start_offset': initial_slice_offset,
-                            'current_offset': initial_slice_offset,
-                            'depth': 0,
-                            'is_active': True,
-                            'trace_points': [(center_x, center_y, initial_slice_offset)],
-                            'matched_in_current_slice': False
-                        })
+                #     if not is_duplicate:
+                #         unique_positions.append((center_x, center_y))
+                #         potential_holes.append({
+                #             'id': f"hole_{len(potential_holes)+1}",
+                #             'initial_position': [center_x, center_y, initial_slice_offset],
+                #             'initial_shape': list(poly.exterior.coords),
+                #             'initial_area': poly.area,
+                #             'current_position': [center_x, center_y, initial_slice_offset],
+                #             'current_area': poly.area,
+                #             'start_offset': initial_slice_offset,
+                #             'current_offset': initial_slice_offset,
+                #             'depth': 0,
+                #             'is_active': True,
+                #             'trace_points': [(center_x, center_y, initial_slice_offset)],
+                #             'matched_in_current_slice': False
+                #         })
                         
             except Exception as e:
                 print(f"      -> 警告：处理初始多边形时出错: {e}")
@@ -3341,16 +2769,16 @@ def estimate_hole_depth_with_svg_saving_and_multi_holes(original_mesh_o3d, stl_m
                                     'polygon': inner_poly
                                 })
                         
-                        # 如果没有内部环路，但外边界面积足够大
-                        if not poly.interiors and poly.area > 1e-4:
-                            centroid = poly.centroid
-                            center_x, center_y = centroid.x, centroid.y
-                            current_features.append({
-                                'position': [center_x, center_y, current_offset],
-                                'area': poly.area,
-                                'shape': list(poly.exterior.coords),
-                                'polygon': poly
-                            })
+                        # # 如果没有内部环路，但外边界面积足够大
+                        # if not poly.interiors and poly.area > 1e-4:
+                        #     centroid = poly.centroid
+                        #     center_x, center_y = centroid.x, centroid.y
+                        #     current_features.append({
+                        #         'position': [center_x, center_y, current_offset],
+                        #         'area': poly.area,
+                        #         'shape': list(poly.exterior.coords),
+                        #         'polygon': poly
+                        #     })
                                 
                     except Exception as e:
                         print(f"      -> 警告：处理当前多边形时出错: {e}")
@@ -3405,7 +2833,7 @@ def estimate_hole_depth_with_svg_saving_and_multi_holes(original_mesh_o3d, stl_m
         slice_count += 1
 
     # 合并过于接近的孔洞（在最后阶段处理可能的重复）
-    final_holes = merge_close_holes(potential_holes, xy_tolerance * 0.7)
+    final_holes = merge_close_holes(potential_holes, xy_tolerance )
 
     # 构建最终结果 - 在这里过滤掉深度小于阈值的结果
     final_results = {}
@@ -3499,13 +2927,910 @@ def merge_close_holes(holes, position_tolerance):
     return merged_holes
 
 
-if __name__ == "__main__":
-    STL_path = r"D:\Code\Test_SAMPLE\hole_on_slope.stl" # 请替换为您的STL文件路径
+#深度估算
+def analyze_hole_depth_by_region_stacking(stl_file_path=r"D:\Code\Test_SAMPLE\Slope.STL", 
+                                        slice_offset=0.0, 
+                                        log_file_path=None, 
+                                        visualize_on=True):
+    """
+    使用连通域叠加法来分析孔洞深度的新方法
+    """
+    start_time = time.time()
+    if log_file_path is None:
+        log_file_path = f"analyze_hole_depth_by_region_stacking_{time.strftime('%Y%m%d_%H%M%S')}.log"
+    logger = setup_logging(log_file_path)
+    original_mesh_o3d, stl_mesh_for_analysis = load_mesh(stl_file_path)
+    
+    # 1. 获取所有连通域并按面积降序排序
+    all_regions = generate_region(stl_mesh_for_analysis)
+    all_regions = sorted(all_regions, key=lambda r: r['total_area'], reverse=True)
+    
+    logger.info(f"--- 找到 {len(all_regions)} 个连通区域 ---")
+    print(f"找到 {len(all_regions)} 个连通区域")
+    
+    # 2. 找到带孔的候选区域（通过切片分析）
+    hole_candidate_regions = find_hole_candidate_regions_by_slice(stl_mesh_for_analysis, original_mesh_o3d, slice_offset)
+    
+    if not hole_candidate_regions:
+        print("未找到带孔的候选区域")
+        logger.info("未找到带孔的候选区域")
+        return
+    
+    print(f"找到 {len(hole_candidate_regions)} 个带孔候选区域")
+    logger.info(f"找到 {len(hole_candidate_regions)} 个带孔候选区域")
+    
+    # 3. 对每个带孔区域进行深度分析
+    depth_analysis_results = []
+    
+    for candidate_region in hole_candidate_regions:
+        region_id = candidate_region['region_id']
+        region_info = next(r for r in all_regions if r['id'] == region_id)
+        region_normal = -region_info['normal']
+        
+        print(f"\n分析区域 #{region_id} (面积: {region_info['total_area']:.2f}) 的深度...")
+        logger.info(f"分析区域 #{region_id} (面积: {region_info['total_area']:.2f}) 的深度...")
+        
+        # 找到与当前区域法向量平行的所有区域
+        parallel_regions = find_parallel_regions(all_regions, region_normal, angle_tolerance=5.0)
+        
+        # 按面积降序排序
+        parallel_regions_sorted = sorted(parallel_regions, key=lambda r: r['total_area'], reverse=True)
+        
+        # 排除当前区域本身
+        other_parallel_regions = [r for r in parallel_regions_sorted if r['id'] != region_id]
+        
+        if not other_parallel_regions:
+            print(f"  区域 #{region_id} 没有找到平行的其他区域")
+            continue
+        
+        # 计算各区域在法线方向上的距离
+        base_center = calculate_region_center(stl_mesh_for_analysis, region_info['face_indices'])
+        
+        # 按法线方向距离排序（沿法向反方向）
+        regions_with_distances = []
+        for reg in other_parallel_regions:
+            reg_center = calculate_region_center(stl_mesh_for_analysis, reg['face_indices'])
+            distance = np.dot((reg_center - base_center), -region_normal)  # 沿法向反方向的距离
+            regions_with_distances.append({
+                'region': reg,
+                'distance': distance,
+                'center': reg_center
+            })
+        
+        # 按距离排序（最近的在前面）
+        regions_with_distances.sort(key=lambda x: x['distance'])
+        
+        # 进行叠加分析
+        stacking_result = perform_region_stacking_analysis(
+            stl_mesh_for_analysis, 
+            region_info, 
+            regions_with_distances,
+            region_normal
+        )
+        
+        if stacking_result:
+            depth_analysis_results.append({
+                'base_region_id': region_id,
+                'base_region_info': region_info,
+                'stacking_result': stacking_result,
+                'parallel_regions': regions_with_distances
+            })
+    
+    # 4. 输出结果
+    print(f"\n=== 深度分析结果 ===")
+    valid_results = []
+    for result in depth_analysis_results:
+        base_id = result['base_region_id']
+        stacking = result['stacking_result']
+        max_depth = stacking.get('max_depth', 0)
+        
+        # 过滤掉深度为0的孔
+        if max_depth > 1:
+            is_through_hole = stacking.get('is_through_hole', False)
+            result['actual_max_depth'] = max_depth  # 添加实际深度信息
+            
+            valid_results.append(result)
+            
+            print(f"区域 {base_id}: 最大深度 = {max_depth:.3f}mm, 是否通孔 = {is_through_hole}")
+            logger.info(f"区域 {base_id}: 最大深度 = {max_depth:.3f}mm, 是否通孔 = {is_through_hole}")
+            
+            # 显示堆叠详情
+            for layer in stacking.get('layers', []):
+                print(f"  距离: {layer['distance']:.3f}mm, 面积: {layer['area']:.3f}")
+        else:
+            print(f"区域 {base_id}: 深度为0，已过滤")
+            logger.info(f"区域 {base_id}: 深度为0，已过滤")
+    
+    print(f"\n有效结果数量: {len(valid_results)}")
+    logger.info(f"有效结果数量: {len(valid_results)}")
+    
+    end_time = time.time()
+    elapsed_time = end_time - start_time
+    print(f"\n总耗时: {elapsed_time:.2f} 秒")
+    logger.info(f"总耗时: {elapsed_time:.2f} 秒")
+    
+    return valid_results
 
-    # see_all_region(STL_path)
+
+def find_hole_candidate_regions_by_slice(stl_mesh_for_analysis, original_mesh_o3d, slice_offset=0.0):
+    """
+    通过切片分析找到带孔的候选区域
+    """
+    all_regions = generate_region(stl_mesh_for_analysis)
+    hole_candidate_regions = []
+    
+    for region in all_regions:
+        region_face_indices = region['face_indices']
+        region_normal = -region['normal']
+        
+        # 计算区域的质心作为基准平面原点
+        region_vertices_set = set()
+        for face_idx in region_face_indices:
+            face_tri = stl_mesh_for_analysis.vectors[face_idx]
+            for vertex in face_tri:
+                region_vertices_set.add(tuple(vertex))
+        region_vertices_array = np.array(list(region_vertices_set))
+        base_origin = np.mean(region_vertices_array, axis=0)
+        current_origin = base_origin + region_normal * slice_offset
+        
+        # 获取切片线
+        slice_lines_3d, _ = slice_mesh_with_plane(original_mesh_o3d, region_normal, current_origin, faces_to_check=None)
+        if not slice_lines_3d:
+            continue
+
+        # 投影到2D
+        projected_lines_2d, _, _, _ = project_lines_to_2d_with_basis(slice_lines_3d, region_normal, current_origin, return_basis=True)
+        processed_lines_2d = [force_close_line(line, tolerance=1e-4) for line in projected_lines_2d]
+        resolution = 0.01
+        contour_result = reconstruct_2d_contours(processed_lines_2d, tolerance=resolution, min_area=resolution**2)
+        polygons = contour_result['polygons']
+
+        # 检查是否有孔洞
+        has_holes = any(len(poly.interiors) > 0 for poly in polygons)
+        if has_holes:
+            hole_candidate_regions.append({
+                'region_id': region['id'],
+                'region_info': region,
+                'has_holes': True
+            })
+    
+    return hole_candidate_regions
+
+
+def find_parallel_regions(all_regions, reference_normal, angle_tolerance=5.0):
+    """
+    找到与参考法向量平行的区域
+    """
+    parallel_regions = []
+    cos_tolerance = math.cos(math.radians(angle_tolerance))
+    
+    for region in all_regions:
+        region_normal = -region['normal']
+        cos_angle = abs(np.dot(reference_normal, region_normal))
+        
+        # 检查是否平行（角度小于容差）或反向平行
+        if cos_angle > cos_tolerance:
+            parallel_regions.append(region)
+    
+    return parallel_regions
+
+
+def calculate_region_center(stl_mesh_for_analysis, face_indices):
+    """
+    计算区域的中心点
+    """
+    vertices_set = set()
+    for face_idx in face_indices:
+        face_tri = stl_mesh_for_analysis.vectors[face_idx]
+        for vertex in face_tri:
+            vertices_set.add(tuple(vertex))
+    vertices_array = np.array(list(vertices_set))
+    return np.mean(vertices_array, axis=0)
+
+
+def perform_region_stacking_analysis_with_individual_holes(stl_mesh_for_analysis, base_region, 
+                                                         regions_with_distances, region_normal, 
+                                                         original_mesh_o3d):
+    """
+    执行区域叠加分析，同时分析单个孔洞的详细信息
+    """
+    # 获取基础区域的边界投影
+    base_boundary_lines_3d = get_region_boundary_as_lines_3d_direct(stl_mesh_for_analysis, base_region['face_indices'])
+    if not base_boundary_lines_3d:
+        return None
+    
+    base_origin = calculate_region_center(stl_mesh_for_analysis, base_region['face_indices'])
+    base_projected_boundary, u, v, _ = project_lines_to_2d_with_basis(base_boundary_lines_3d, region_normal, base_origin, return_basis=True)
+    
+    # 构建基础区域的2D多边形
+    base_boundary_coords = []
+    for line in base_projected_boundary:
+        coords = list(line.coords)
+        if coords[0] != coords[-1]:
+            coords.append(coords[0])  # 闭合
+        base_boundary_coords.extend(coords)
+    
+    if len(base_boundary_coords) < 3:
+        return None
+    
+    base_polygon = Polygon(base_boundary_coords)
+    if not base_polygon.is_valid:
+        base_polygon = base_polygon.buffer(0)  # 尝试修复
+    
+    if not base_polygon.is_valid or base_polygon.area <= 0:
+        return None
+    
+    # 分析各层的填充情况
+    layers = []
+    filled_area = base_polygon  # 当前已填充的区域
+    
+    for reg_dist_info in regions_with_distances:
+        region = reg_dist_info['region']
+        distance = reg_dist_info['distance']
+        
+        # 获取当前层的边界
+        layer_boundary_lines_3d = get_region_boundary_as_lines_3d_direct(stl_mesh_for_analysis, region['face_indices'])
+        if not layer_boundary_lines_3d:
+            continue
+        
+        layer_origin = calculate_region_center(stl_mesh_for_analysis, region['face_indices'])
+        layer_projected_boundary, _, _, _ = project_lines_to_2d_with_basis(layer_boundary_lines_3d, region_normal, layer_origin, return_basis=True)
+        
+        # 构建当前层的2D多边形
+        layer_boundary_coords = []
+        for line in layer_projected_boundary:
+            coords = list(line.coords)
+            if coords[0] != coords[-1]:
+                coords.append(coords[0])  # 闭合
+            layer_boundary_coords.extend(coords)
+        
+        if len(layer_boundary_coords) < 3:
+            continue
+        
+        layer_polygon = Polygon(layer_boundary_coords)
+        if not layer_polygon.is_valid:
+            layer_polygon = layer_polygon.buffer(0)  # 尝试修复
+        
+        if not layer_polygon.is_valid or layer_polygon.area <= 0:
+            continue
+        
+        # 检查当前层是否在基础区域内
+        layer_in_base = layer_polygon.intersection(base_polygon)
+        
+        if not layer_in_base.is_empty and layer_in_base.area > 1e-6:
+            # 计算填充率
+            expected_area = layer_in_base.area
+            current_filled_area_in_layer = filled_area.intersection(layer_in_base)
+            fill_rate = current_filled_area_in_layer.area / expected_area if expected_area > 0 else 0
+            
+            layer_info = {
+                'region_id': region['id'],
+                'distance': distance,
+                'area': layer_in_base.area,
+                'fill_rate': fill_rate,
+                'layer_polygon': layer_in_base
+            }
+            layers.append(layer_info)
+            
+            # 更新已填充区域
+            filled_area = filled_area.union(layer_in_base).intersection(base_polygon)
+            
+            # 检查是否完全填充或达到通孔条件
+            remaining_area = base_polygon.difference(filled_area)
+            if remaining_area.area < 1e-6:  # 基本完全填充
+                break
+    
+    # 计算最大深度
+    max_depth = max([layer['distance'] for layer in layers], default=0) if layers else 0
+    
+    # 判断是否为通孔
+    is_through_hole = False
+    if layers:
+        farthest_layer = max(layers, key=lambda x: x['distance'])
+        base_area = base_polygon.area
+        farthest_area = farthest_layer['area']
+        if abs(farthest_area - base_area) / base_area < 0.1:  # 面积相差10%以内
+            is_through_hole = True
+    
+    # 分析单个孔洞
+    individual_holes = analyze_individual_holes_from_stacking(
+        stl_mesh_for_analysis, original_mesh_o3d, base_region, 
+        regions_with_distances, region_normal, base_polygon, base_origin, u, v
+    )
+    
+    return {
+        'base_polygon': base_polygon,
+        'layers': layers,
+        'max_depth': max_depth,
+        'is_through_hole': is_through_hole,
+        'final_remaining_area': base_polygon.difference(filled_area).area,
+        'individual_holes': individual_holes  # 新增：单个孔洞信息
+    }
+
+def analyze_individual_holes_from_stacking(stl_mesh_for_analysis, original_mesh_o3d,
+                                         base_region, regions_with_distances, 
+                                         region_normal, base_polygon, base_origin, u, v):
+    """
+    从叠加分析中提取单个孔洞的详细信息
+    """
+    # 首先获取基础区域的切片，找出孔洞轮廓
+    base_boundary_lines_3d = get_region_boundary_as_lines_3d_direct(stl_mesh_for_analysis, base_region['face_indices'])
+    if not base_boundary_lines_3d:
+        return []
+    
+    # 重构基础区域的2D多边形，识别内外环
+    base_projected_boundary, _, _, _ = project_lines_to_2d_with_basis(base_boundary_lines_3d, region_normal, base_origin, return_basis=True)
+    processed_lines_2d = [force_close_line(line, tolerance=1e-4) for line in base_projected_boundary]
+    contour_result = reconstruct_2d_contours(processed_lines_2d, tolerance=0.01, min_area=1e-6)
+    base_polygons = contour_result['polygons']
+    
+    # 提取基础区域中的孔洞（内环）
+    base_holes = []
+    for poly in base_polygons:
+        for interior_idx, interior_ring in enumerate(poly.interiors):
+            hole_polygon = Polygon(interior_ring.coords)
+            base_holes.append({
+                'hole_polygon': hole_polygon,
+                'hole_id': f"{base_region['id']}_hole_{interior_idx}",
+                'original_coords': interior_ring.coords[:]
+            })
+    
+    # 分析每个基础孔洞的深度和形状
+    individual_holes = []
+    for base_hole in base_holes:
+        hole_polygon_2d = base_hole['hole_polygon']
+        hole_3d_coords = base_hole['original_coords']
+        
+        # 找到对应的深度区域
+        corresponding_depth_region = find_corresponding_depth_region(
+            stl_mesh_for_analysis, original_mesh_o3d,
+            hole_polygon_2d, base_origin, u, v, 
+            regions_with_distances, region_normal
+        )
+        
+        if corresponding_depth_region:
+            depth_region = corresponding_depth_region['region']
+            depth_distance = corresponding_depth_region['distance']
+            
+            # 获取深度区域的真实边界形状
+            depth_boundary_lines_3d = get_region_boundary_as_lines_3d_direct(
+                stl_mesh_for_analysis, depth_region['face_indices']
+            )
+            
+            if depth_boundary_lines_3d:
+                depth_origin = calculate_region_center(stl_mesh_for_analysis, depth_region['face_indices'])
+                depth_projected_boundary, _, _, _ = project_lines_to_2d_with_basis(
+                    depth_boundary_lines_3d, region_normal, depth_origin, return_basis=True
+                )
+                
+                # 重构深度区域的2D多边形
+                depth_processed_lines = [force_close_line(line, tolerance=1e-4) for line in depth_projected_boundary]
+                depth_contour_result = reconstruct_2d_contours(depth_processed_lines, tolerance=0.01, min_area=1e-6)
+                depth_polygons = depth_contour_result['polygons']
+                
+                # 找到与基础孔洞对应的形状
+                target_shape_2d = find_matching_shape_in_depth_region(
+                    hole_polygon_2d, depth_polygons
+                )
+                
+                if target_shape_2d:
+                    # 检查是否为通孔
+                    is_through_hole = check_if_through_hole(
+                        original_mesh_o3d, hole_3d_coords, region_normal
+                    )
+                    
+                    # 计算3D质心
+                    centroid_2d = target_shape_2d.centroid
+                    centroid_3d = base_origin + centroid_2d.x * u + centroid_2d.y * v
+                    
+                    hole_data = {
+                        'hole_id': base_hole['hole_id'],
+                        'region_id': base_region['id'],
+                        'depth': depth_distance if not is_through_hole else float('inf'),
+                        'is_through_hole': is_through_hole,
+                        'shape_2d': target_shape_2d,
+                        'shape_type': classify_hole_shape(target_shape_2d),
+                        'area': target_shape_2d.area,
+                        'perimeter': target_shape_2d.length,
+                        'centroid_2d': (centroid_2d.x, centroid_2d.y),
+                        'centroid_3d': centroid_3d,
+                        'bounds': target_shape_2d.bounds,
+                        'original_3d_coords': hole_3d_coords
+                    }
+                    
+                    individual_holes.append(hole_data)
+    
+    return individual_holes
+
+
+def identify_holes_on_inclined_surfaces(
+    stl_mesh_for_analysis,
+    original_mesh_o3d,
+    output_dir="D:/Code/svg/",
+    stl_name="model",
+    angle_threshold_deg=10.0,  # 与坐标轴夹角大于此值的面被视为斜面
+    area_threshold=10.0,       # 面积阈值，过滤小面积面
+    slice_density=1.0,         # 切片密度（mm），越小越密集
+    xy_tolerance=0.1,          # 平面坐标容差
+    area_tolerance=0.1,        # 面积容差
+    min_depth_mm=0.5,          # 最小深度阈值
+    target_axis='any'          # 'x', 'y', 'z', 或 'any'，指定要分析哪个轴向的斜面
+):
+    """
+    识别模型斜面上的孔洞（按照连通域-倾斜面-有孔区域-连续切片-分析的流程）
+    
+    Args:
+        stl_mesh_for_analysis: numpy-stl mesh对象，用于连通域分析
+        original_mesh_o3d: Open3D mesh对象，用于切片
+        output_dir: 输出SVG文件的根目录
+        stl_name: 模型名称（不含扩展名）
+        angle_threshold_deg: 与坐标轴夹角阈值，大于此值的面被视为斜面
+        area_threshold: 面积阈值，过滤小面积面
+        slice_density: 切片间距（mm）
+        xy_tolerance: 平面坐标容差
+        area_tolerance: 面积容差
+        min_depth_mm: 最小深度阈值
+        target_axis: 目标轴向 ('x', 'y', 'z', 'any')
+    
+    Returns:
+        dict: 包含斜面上孔洞信息的字典
+    """
+    print(f"[斜面孔识别] 开始分析模型 '{stl_name}' 的斜面孔洞...")
+    
+    # 1. 连通域分析：使用连通域算法找到所有相似法线的区域
+    all_regions = region_growing_find_all_surfaces(stl_mesh_for_analysis, angle_threshold_deg=1.0)
+    all_regions = sorted(all_regions, key=lambda x: x['total_area'], reverse=True)
+    
+    # 2. 倾斜面筛选：过滤出相对于指定轴倾斜的面区域
+    inclined_regions = []
+    z_axis = np.array([0.0, 0.0, 1.0])
+    x_axis = np.array([1.0, 0.0, 0.0])
+    y_axis = np.array([0.0, 1.0, 0.0])
+    
+    cos_threshold = np.cos(np.radians(angle_threshold_deg))
+    
+    for region in all_regions[:50]:
+        normal = region['normal']
+        
+        # 确保法线是数值数组
+        if isinstance(normal, str):
+            import ast
+            try:
+                normal = np.array(ast.literal_eval(normal))
+            except:
+                continue  # 跳过无法解析的法线
+        
+        # 计算法线与各坐标轴的夹角余弦值
+        dot_with_z = abs(np.dot(normal, z_axis))
+        dot_with_x = abs(np.dot(normal, x_axis))
+        dot_with_y = abs(np.dot(normal, y_axis))
+        
+        # 根据目标轴向筛选斜面
+        is_inclined = False
+        primary_axis = None
+        
+        if target_axis == 'x' or target_axis == 'any':
+            # 与X轴夹角大于angle_threshold_deg的面
+            if dot_with_x < cos_threshold:
+                is_inclined = True
+                primary_axis = 'x'
+        
+        if target_axis == 'y' or target_axis == 'any':
+            # 与Y轴夹角大于angle_threshold_deg的面
+            if dot_with_y < cos_threshold:
+                is_inclined = True
+                primary_axis = 'y'
+        
+        if target_axis == 'z' or target_axis == 'any':
+            # 与Z轴夹角大于angle_threshold_deg的面
+            if dot_with_z < cos_threshold:
+                is_inclined = True
+                primary_axis = 'z'
+        
+        # 同时满足面积要求
+        if is_inclined and region['total_area'] > area_threshold:
+            region['primary_axis'] = primary_axis  # 添加主轴信息
+            region['normal'] = normal  # 更新法线为数组形式
+            inclined_regions.append(region)
+    
+    print(f"[斜面孔识别] 找到 {len(inclined_regions)} 个符合条件的倾斜面区域")
+    
+    # 3. 对每个倾斜面区域进行孔洞检测
+    inclined_holes_results = {}
+    
+    for i, region in enumerate(inclined_regions):
+        primary_axis = region['primary_axis']
+        print(f"[斜面孔识别] 正在分析第 {i+1}/{len(inclined_regions)} 个倾斜面区域 (主轴: {primary_axis.upper()})...")
+        
+        region_face_indices = region['face_indices']
+        region_normal = -region['normal']  # 反转法线方向
+        
+        # 确保法线是浮点数组
+        region_normal = np.asarray(region_normal, dtype=np.float64)
+        
+        # 计算区域的中心点作为切片平面的原点
+        region_vertices_set = set()
+        for face_idx in region_face_indices:
+            face_tri = stl_mesh_for_analysis.vectors[face_idx]
+            for vertex in face_tri:
+                region_vertices_set.add(tuple(vertex))
+        region_vertices_array = np.array(list(region_vertices_set))
+        plane_origin = np.mean(region_vertices_array, axis=0)
+        
+        # 获取区域的边界线
+        boundary_lines_3d = get_region_boundary_as_lines_3d_direct(stl_mesh_for_analysis, region_face_indices)
+        
+        if not boundary_lines_3d:
+            print(f"  -> 无法获取区域边界线，跳过")
+            continue
+        
+        # 检测该倾斜面区域中是否存在孔洞（通过单一切片判断）
+        has_holes = check_if_region_has_holes(
+            original_mesh_o3d,
+            region_normal,
+            plane_origin,
+            boundary_lines_3d,
+            area_threshold
+        )
+        
+        if not has_holes:
+            print(f"  -> 倾斜面区域 {region['id']} 未发现孔洞，跳过详细分析")
+            continue
+            
+        print(f"  -> 发现倾斜面区域 {region['id']} 中存在孔洞，进行连续切片分析...")
+        
+        # 4. 有孔区域的连续切片
+        # 计算沿着法线方向的投影长度，确定切片范围
+        projection_length = calculate_projection_length_along_normal(original_mesh_o3d, region_normal)
+        
+        # 执行一系列平行切片
+        slice_results = []
+        num_slices = max(2, int(projection_length / slice_density))
+        
+        # 为当前倾斜面区域准备切片数据，以便传递给孔洞分析函数
+        inclined_slice_data = {
+            'slices': [],
+            'normal': region_normal,
+            'origin': plane_origin,
+            'primary_axis': primary_axis
+        }
+        
+        for j in range(num_slices):
+            # 计算当前切片的偏移量
+            offset_ratio = j / (num_slices - 1) if num_slices > 1 else 0.5
+            current_offset = projection_length * offset_ratio - projection_length/2
+            current_origin = plane_origin + region_normal * current_offset
+            
+            # 执行切片
+            slice_lines_3d, _ = slice_mesh_with_plane(
+                original_mesh_o3d, 
+                region_normal, 
+                current_origin, 
+                faces_to_check=None
+            )
+            
+            if not slice_lines_3d:
+                continue
+                
+            # 将3D切片线投影到2D
+            projected_lines_2d, _, _, _ = project_lines_to_2d_with_basis(
+                slice_lines_3d + boundary_lines_3d, 
+                region_normal, 
+                current_origin, 
+                return_basis=True
+            )
+            
+            # 分离边界线和切片线
+            boundary_count = len(boundary_lines_3d)
+            boundary_lines_2d = projected_lines_2d[:boundary_count]
+            slice_lines_2d = projected_lines_2d[boundary_count:]
+            #  构建边界多边形以过滤切片线
+            boundary_polygons = []
+            for line_2d in boundary_lines_2d:
+                if len(line_2d.coords) >= 3:
+                    try:
+                        coords = list(line_2d.coords)
+                        if coords[0] != coords[-1]:
+                            coords.append(coords[0])
+                        if len(coords) >= 3:
+                            polygon = Polygon(coords)
+                            if polygon.is_valid and polygon.area > 1e-8:
+                                buffered_polygon = polygon.buffer(1e-6, join_style=2)
+                                if buffered_polygon.is_valid:
+                                    boundary_polygons.append(buffered_polygon)
+                                else:
+                                    boundary_polygons.append(polygon)
+                    except Exception as e:
+                        print(f"  -> 构建边界多边形时出错: {e}")
+                        continue
+            
+            if boundary_polygons:
+                try:
+                    if len(boundary_polygons) == 1:
+                        combined_boundary = boundary_polygons[0]
+                    else:
+                        combined_boundary = unary_union(boundary_polygons)
+                    
+                    # 过滤切片线：只保留边界内的线
+                    filtered_slice_lines_2d = []
+                    for line_2d in slice_lines_2d:
+                        coords = list(line_2d.coords)
+                        points_inside = 0
+                        total_points = len(coords)
+                        for coord in coords:
+                            point = Point(coord)
+                            if combined_boundary.contains(point) or combined_boundary.touches(point):
+                                points_inside += 1
+                        
+                        if points_inside / total_points > 0.5:
+                            filtered_slice_lines_2d.append(line_2d)
+                except Exception as e:
+                    print(f"  -> 边界过滤出错，使用原始切片线: {e}")
+                    filtered_slice_lines_2d = slice_lines_2d
+            else:
+                filtered_slice_lines_2d = slice_lines_2d
+            # 不再过滤，直接使用所有切片线
+            # filtered_slice_lines_2d = slice_lines_2d
+            
+            # 处理线条：边界线用大容差，切片线用小容差
+            processed_lines_2d = []
+            for idx, line in enumerate(boundary_lines_2d + filtered_slice_lines_2d):
+                if idx < len(boundary_lines_2d):  # 边界线
+                    closed_line = force_close_line(line, tolerance=1e-3)
+                    processed_lines_2d.append(closed_line)
+                else:  # 切片线
+                    processed_lines_2d.append(force_close_line(line, tolerance=1e-6))
+            
+            # 轮廓重建
+            resolution = 0.01
+            contour_result = reconstruct_2d_contours(processed_lines_2d, tolerance=resolution, min_area=resolution**2)
+            
+            # 检查是否有孔洞
+            polygons = contour_result['polygons']
+            holes_in_slice = []
+            for poly_idx, poly in enumerate(polygons):
+                if len(poly.interiors) > 0:
+                    hole_count = len(poly.interiors)
+                    holes_in_slice.append({
+                        'polygon_idx': poly_idx,
+                        'hole_count': hole_count,
+                        'interior_rings': poly.interiors,
+                        'exterior_coords': list(poly.exterior.coords)
+                    })
+            
+            if holes_in_slice:
+                slice_results.append({
+                    'slice_index': j,
+                    'offset': current_offset,
+                    'origin': current_origin,
+                    'holes': holes_in_slice,
+                    'contour_result': contour_result
+                })
+                
+                # 保存当前切片的SVG - 修正参数数量
+                # 计算投影基向量
+                U = np.cross(region_normal, [1,0,0]) if abs(region_normal[2]) < 0.9 else np.cross(region_normal, [0,1,0])
+                V = np.cross(region_normal, U)
+                
+                # 归一化
+                U = U / np.linalg.norm(U)
+                V = V / np.linalg.norm(V)
+                
+                save_candicate_slice_to_svg(
+                    contour_result, 
+                    U.astype(np.float64),           # U
+                    V.astype(np.float64),           # V
+                    plane_origin.astype(np.float64), # plane_origin
+                    current_offset,                 # offset_mm
+                    region_normal.astype(np.float64), # normal_vector
+                    output_dir, 
+                    stl_name, 
+                    f"inclined_{region['id']}_axis_{primary_axis}", # hole_id
+                    region['id']                    # region_id (现在是第10个参数)
+                )
+            
+            # 将当前切片结果转换为SVG内容字符串，用于后续分析
+            if processed_lines_2d:  # 只有当有线条时才创建SVG
+                # 创建SVG内容字符串
+                dwg = svgwrite.Drawing(size=("100px", "100px"), profile='full')
+                
+                # 获取边界用于画布大小
+                all_geoms_for_bounds = [(pt[0], pt[1]) for l in processed_lines_2d for pt in l.coords]
+                if all_geoms_for_bounds:
+                    xs = [p[0] for p in all_geoms_for_bounds]
+                    ys = [p[1] for p in all_geoms_for_bounds]
+                    min_x, max_x = min(xs), max(xs)
+                    min_y, max_y = min(ys), max(ys)
+                    
+                    # 设置画布尺寸，留出10%的边距
+                    margin = 0.1 * max(max_x - min_x, max_y - min_y)
+                    canvas_width = (max_x - min_x + 2 * margin) * 10
+                    canvas_height = (max_y - min_y + 2 * margin) * 10
+                    
+                    # SVG坐标变换函数
+                    def to_svg_coords(x, y):
+                        svg_x = (x - min_x + margin) * 10
+                        svg_y = canvas_height - (y - min_y + margin) * 10
+                        return svg_x, svg_y
+                    
+                    # 绘制线条
+                    for line in processed_lines_2d:
+                        points_svg = [to_svg_coords(p[0], p[1]) for p in line.coords]
+                        path_data = "M " + " L ".join([f"{x},{y}" for x, y in points_svg])
+                        dwg.add(dwg.path(d=path_data, fill="none", stroke="black", stroke_width=1))
+                
+                svg_content = dwg.tostring()
+                
+                # 添加到倾斜切片数据中，模拟三轴切片格式
+                # 根据主轴创建相应轴向的数据结构
+                inclined_slice_data['slices'].append({
+                    'filename': f"inclined_{region['id']}_slice_{j}",
+                    'height': float(current_offset),  # 使用偏移量作为高度
+                    'svg_content': svg_content
+                })
+        
+        if slice_results:
+            # 5. 分析孔深（复用函数）
+            # 根据主轴向创建相应的数据结构
+            # 使用与原XYZ轴切片相同的格式，这样可以复用分析函数
+            triple_axis_like_result = {}
+            if primary_axis == 'x':
+                triple_axis_like_result['x'] = inclined_slice_data
+            elif primary_axis == 'y':
+                triple_axis_like_result['y'] = inclined_slice_data
+            elif primary_axis == 'z':
+                triple_axis_like_result['z'] = inclined_slice_data
+            
+            # 调用现有的孔洞分析函数
+            analysis_result = analyze_holes_from_slice_data(
+                triple_axis_like_result,
+                project_name=f"inclined_region_{region['id']}_axis_{primary_axis}",
+                xy_tolerance=xy_tolerance,
+                area_tolerance=area_tolerance,
+                min_depth_mm=min_depth_mm
+            )
+            
+            # 为倾斜面结果添加额外信息
+            analysis_result['inclined_region_info'] = region
+            
+            inclined_holes_results[region['id']] = {
+                'region_info': region,
+                'slice_results': slice_results,
+                'normal': region_normal,
+                'center': plane_origin,
+                'analysis_result': analysis_result  # 添加分析结果
+            }
+            
+            hole_count = analysis_result['summary']['total_holes']
+            print(f"  -> 倾斜面区域 {region['id']} ({primary_axis.upper()}轴向) 发现 {hole_count} 个孔洞")
+        else:
+            print(f"  -> 倾斜面区域 {region['id']} 未发现孔洞")
+    
+    print(f"[斜面孔识别] 完成。总共在 {len(inclined_holes_results)} 个倾斜面区域中发现孔洞。")
+    return inclined_holes_results
+
+def check_if_region_has_holes(original_mesh_o3d, region_normal, plane_origin, boundary_lines_3d, area_threshold):
+    """
+    快速检查倾斜面区域是否包含孔洞
+    """
+    # 在区域中心执行一次切片
+    slice_lines_3d, _ = slice_mesh_with_plane(
+        original_mesh_o3d, 
+        region_normal, 
+        plane_origin, 
+        faces_to_check=None
+    )
+    
+    if not slice_lines_3d:
+        return False
+    
+    # 将3D切片线投影到2D
+    projected_lines_2d, _, _, _ = project_lines_to_2d_with_basis(
+        slice_lines_3d + boundary_lines_3d, 
+        region_normal, 
+        plane_origin, 
+        return_basis=True
+    )
+    
+    # 分离边界线和切片线
+    boundary_count = len(boundary_lines_3d)
+    boundary_lines_2d = projected_lines_2d[:boundary_count]
+    slice_lines_2d = projected_lines_2d[boundary_count:]
+    
+    # 构建边界多边形以过滤切片线
+    boundary_polygons = []
+    for line_2d in boundary_lines_2d:
+        if len(line_2d.coords) >= 3:
+            try:
+                coords = list(line_2d.coords)
+                if coords[0] != coords[-1]:
+                    coords.append(coords[0])
+                if len(coords) >= 3:
+                    polygon = Polygon(coords)
+                    if polygon.is_valid and polygon.area > 1e-8:
+                        buffered_polygon = polygon.buffer(1e-6, join_style=2)
+                        if buffered_polygon.is_valid:
+                            boundary_polygons.append(buffered_polygon)
+                        else:
+                            boundary_polygons.append(polygon)
+            except Exception as e:
+                print(f"  -> 构建边界多边形时出错: {e}")
+                continue
+    
+    if boundary_polygons:
+        try:
+            if len(boundary_polygons) == 1:
+                combined_boundary = boundary_polygons[0]
+            else:
+                combined_boundary = unary_union(boundary_polygons)
+            
+            # 过滤切片线：只保留边界内的线
+            filtered_slice_lines_2d = []
+            for line_2d in slice_lines_2d:
+                coords = list(line_2d.coords)
+                points_inside = 0
+                total_points = len(coords)
+                for coord in coords:
+                    point = Point(coord)
+                    if combined_boundary.contains(point) or combined_boundary.touches(point):
+                        points_inside += 1
+                
+                if points_inside / total_points > 0.5:
+                    filtered_slice_lines_2d.append(line_2d)
+        except Exception as e:
+            print(f"  -> 边界过滤出错，使用原始切片线: {e}")
+            filtered_slice_lines_2d = slice_lines_2d
+    else:
+        filtered_slice_lines_2d = slice_lines_2d
+    
+    # 处理线条：边界线用大容差，切片线用小容差
+    processed_lines_2d = []
+    for idx, line in enumerate(boundary_lines_2d + filtered_slice_lines_2d):
+        if idx < len(boundary_lines_2d):  # 边界线
+            closed_line = force_close_line(line, tolerance=1e-3)
+            processed_lines_2d.append(closed_line)
+        else:  # 切片线
+            processed_lines_2d.append(force_close_line(line, tolerance=1e-6))
+
+    # 轮廓重建
+    resolution = 0.01
+    contour_result = reconstruct_2d_contours(processed_lines_2d, tolerance=resolution, min_area=resolution**2)
+    
+    # 检查是否有孔洞
+    polygons = contour_result['polygons']
+    for poly in polygons:
+        if len(poly.interiors) > 0:
+            # 检查孔洞面积是否超过阈值
+            for interior_ring in poly.interiors:
+                hole_area = Polygon(interior_ring.coords).area
+                if hole_area > area_threshold:
+                    return True
+    
+    return False
+if __name__ == "__main__":
+    STL_path = r"D:\Code\Test_SAMPLE\hole_on_slope.STL" # 请替换为您的STL文件路径
+    # # visualize_hole_candidate_regions(STL_path, slice_offset=0.1, show_boundary=False,use_boundary_filtering=True)
+    # original_mesh_o3d,stl_mesh_for_analysis = load_mesh(STL_path)
+    
+    # identify_holes_on_inclined_surfaces(
+    # stl_mesh_for_analysis=stl_mesh_for_analysis,
+    # original_mesh_o3d=original_mesh_o3d,
+    # output_dir="D:/Code/svg/",
+    # stl_name="model",
+    # angle_threshold_deg=1.0,  # 与坐标轴夹角大于此值的面被视为斜面
+    # area_threshold=1.0,       # 面积阈值，过滤小面积面
+    # slice_density=0.5,         # 切片密度（mm），越小越密集
+    # xy_tolerance=0.1,          # 平面坐标容差
+    # area_tolerance=0.1,        # 面积容差
+    # min_depth_mm=0.5,          # 最小深度阈值
+    # target_axis='any'
+    # )
+    
+    see_all_region(STL_path)
     # visualize_all_region_boundaries()
-    # visualize_all_region_slices(STL_path,slice_offset=1.1,show_boundary=False)
+    # visualize_all_region_slices(STL_path,slice_offset=0.5,show_boundary=False)
     # debug_visualize_single_region_slice(STL_path, region_id=9, slice_offset=1.1)
     # analyze_holes_in_all_region_slices(stl_file_path=r"D:\Code\Test_SAMPLE\Slope.STL", slice_offset=0.5)
     # analyze_holes(stl_file_path=r"D:\Code\Test_SAMPLE\Slope.STL", slice_offset=0.1,estimate_depths=True)
-    analyze_holes(stl_file_path=STL_path, slice_offset=0.1,estimate_depths=True)
+    # analyze_holes(stl_file_path=STL_path, slice_offset=0.1,estimate_depths=True,use_boundary_filtering=True)
+    # analyze_hole_depth_by_region_stacking(STL_path, slice_offset=0.1, log_file_path=None, visualize_on=False)

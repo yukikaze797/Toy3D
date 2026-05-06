@@ -1,14 +1,16 @@
 import { supabase } from '@/lib/supabase';
 
-// Python 后端通过 Supabase Edge Function 代理访问
-// 本地开发时自动使用 Supabase URL + /functions/v1/reco
+// Python 后端连接地址
+// 优先使用 VITE_PYTHON_WORKER_URL（.env.local 中配置），否则 Fallback 到 4545 端口
+// 注意：不能通过 Supabase Edge Function 代理（本地开发时 Edge Function 未部署）
 const RECO_ENDPOINT = (() => {
-  const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
-  if (supabaseUrl) {
-    return `${supabaseUrl}/functions/v1/reco`;
+  // 显式配置的 Python Worker URL（开发环境用）
+  const pythonUrl = import.meta.env.VITE_PYTHON_WORKER_URL;
+  if (pythonUrl) {
+    return pythonUrl;
   }
-  // Fallback：直接连接 Python 后端（仅开发环境）
-  return import.meta.env.VITE_PYTHON_WORKER_URL || 'http://localhost:8000';
+  // 若 .env.local 中未配置，则使用本地默认端口
+  return 'http://localhost:4545';
 })();
 
 // ==================== 类型定义 ====================
@@ -37,6 +39,7 @@ export interface HoleData {
 
 export interface AnalysisResult {
   success: boolean;
+  project_name?: string;
   mesh_id?: string;
   mesh_info?: MeshInfo;
   holes: HoleData[];
@@ -48,6 +51,13 @@ export interface AnalysisResult {
     z_axis_holes: number;
     inclined_holes?: number;
   };
+  /** 6 张堆叠 PNG（3轴 × depth/mono）的 base64 */
+  images?: Array<{
+    axis: string;
+    type: 'depth' | 'mono';
+    svg_filename: string;
+    png_base64: string;
+  }>;
   error?: string;
   execution_time_ms?: number;
 }
@@ -165,8 +175,12 @@ export const analyzeAssemblyFeatures = async ({
     const arrayBuffer = await stlFile.arrayBuffer();
     const stlBase64 = arrayBufferToBase64(arrayBuffer);
 
+    // 从文件名提取 project_name（如 "Body.stl" → "Body"）
+    const projectName = stlFile.name.replace(/\.stl$/i, '');
+
     const result = await recoFetch<AnalysisResult>('/analyze', {
       stl_base64: stlBase64,
+      project_name: projectName,
       conversation_id: conversationId,
       mesh_id: meshId,
       layer_height: layerHeight,

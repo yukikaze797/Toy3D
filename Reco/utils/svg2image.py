@@ -61,7 +61,7 @@ def convert_svgs_in_folder(folder_path, dpi=300, overwrite=False):
 
 if __name__ == "__main__":
     # --- 用户配置区 ---
-    TARGET_FOLDER = r"D:\Code\svg\中继器（底座上半）（47cm）" # 修改为你的实际文件夹路径
+    TARGET_FOLDER = r"D:\Code\svg\哨戒塔白" # 修改为你的实际文件夹路径
     DPI_SETTING = 300 # 输出分辨率，300适合高清打印/AI训练，若需快速预览可设为 96
     # -----------------
 

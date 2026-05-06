@@ -1246,7 +1246,7 @@ function TextAreaChat({
           setMeshFilename(file.name);
           console.log('🔵 meshFilename set:', file.name);
 
-          meshFiles.setMeshFile(file.name, file);
+          meshFiles.setMeshFile(file.name, file, conversation.id);
 
           const renders = await renderMultipleAngles(geometry, boundingBox);
           console.log('🔵 Renders generated:', renders.length);

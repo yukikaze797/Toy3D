@@ -12,7 +12,9 @@ import {
   useSendContentMutation,
   useChangeRatingMutation,
 } from '@/services/messageService';
+import { analyzeAssemblyFeatures, AnalysisResult } from '@/services/modifyChatService';
 import { useAuth } from '@/contexts/AuthContext';
+import { useMeshFiles } from '@/contexts/MeshFilesContext';
 import Tree from '@shared/Tree';
 import { useRequestCancellation } from '@/hooks/useRequestCancellation';
 import posthog from 'posthog-js';
@@ -26,6 +28,68 @@ export function ModifyEditorView() {
   const [color, setColor] = useState('#00A6FF');
   const { cancelRequest } = useRequestCancellation();
   const isTabletOrMobile = useMediaQuery('(max-width: 1024px)');
+
+  // ---- Reco analysis debug state ----
+  const [analysisData, setAnalysisData] = useState<AnalysisResult | null>(null);
+  const [isAnalysisRunning, setIsAnalysisRunning] = useState(false);
+  const analysisMeshFileRef = useRef<File | null>(null);
+
+  const { getLatestSTLFile, getSTLFileByName, clearConversationFiles } = useMeshFiles();
+  const prevConvIdRef = useRef<string | null>(null);
+
+  // 切换对话时清除旧会话的 STL 文件缓存
+  useEffect(() => {
+    if (prevConvIdRef.current && prevConvIdRef.current !== conversation.id) {
+      console.log(`🟡 Conversation changed: ${prevConvIdRef.current} → ${conversation.id}, clearing old files`);
+      analysisMeshFileRef.current = null;
+      setAnalysisData(null);
+    }
+    prevConvIdRef.current = conversation.id;
+  }, [conversation.id]);
+
+  // 从 MeshFilesContext 获取 STL 文件（消息保存到数据库后 File 对象会丢失）
+  // 优先根据文件名精确匹配，否则取最新上传的 STL
+  const loadSTLFromMeshFiles = useCallback((filenameHint?: string): File | null => {
+    let stlEntry;
+    if (filenameHint) {
+      stlEntry = getSTLFileByName(filenameHint);
+    }
+    if (!stlEntry) {
+      stlEntry = getLatestSTLFile();
+    }
+    if (stlEntry) {
+      const file = new File([stlEntry.blob], stlEntry.name, { type: 'application/sla' });
+      return file;
+    }
+    return null;
+  }, [getLatestSTLFile, getSTLFileByName]);
+
+  const handleRunAnalysis = useCallback(async () => {
+    // 优先使用 ref 里缓存的 File，否则从 MeshFilesContext 加载
+    let stlFile = analysisMeshFileRef.current;
+    if (!stlFile) {
+      stlFile = loadSTLFromMeshFiles();
+    }
+    if (!stlFile) {
+      console.warn('⚠️ No STL file available for analysis. Upload an STL first.');
+      return;
+    }
+    setIsAnalysisRunning(true);
+    try {
+      const result = await analyzeAssemblyFeatures({
+        stlFile,
+        conversationId: conversation.id,
+        meshId: `mesh_debug_${Date.now()}`,
+        layerHeight: 1.0,  // ← 改这里！值越小切片越精细（0.5=普通，0.2=精细，1.0=快速）
+      });
+      setAnalysisData(result);
+      console.log('🔬 Reco analysis result:', result);
+    } catch (err) {
+      console.error('❌ Reco analysis failed:', err);
+    } finally {
+      setIsAnalysisRunning(false);
+    }
+  }, [conversation.id, loadSTLFromMeshFiles]);
 
   const currentProcessingMessageRef = useRef<string | null>(null);
 
@@ -131,6 +195,30 @@ export function ModifyEditorView() {
     [sendMessageMutation, conversation.id, conversation.settings?.model],
   );
 
+  // 当用户发送了包含 STL 的消息后，自动触发 Reco 分析
+  // 注意：不能依赖 lastMessage.content.mesh.file（存入数据库后 File 对象丢失）
+  // 必须从 MeshFilesContext 获取实际文件
+  useEffect(() => {
+    if (!lastMessage?.content.mesh) return;
+    
+    // 确认这是一条刚发送的含 STL 的用户消息
+    if (lastMessage.role !== 'user') return;
+    
+    const stlEntry = getLatestSTLFile();
+    if (!stlEntry) return;
+    
+    const file = new File([stlEntry.blob], stlEntry.name, { type: 'application/sla' });
+    analysisMeshFileRef.current = file;
+    console.log(`🟢 Auto-triggering Reco analysis for ${stlEntry.name}`);
+    
+    // 延迟一小段时间再触发，确保消息完全保存
+    const timer = setTimeout(() => {
+      handleRunAnalysis();
+    }, 1500);
+    
+    return () => clearTimeout(timer);
+  }, [lastMessage, handleRunAnalysis, getLatestSTLFile]);
+
   return (
     <ModifyView
       messages={currentMessageBranch}
@@ -147,6 +235,9 @@ export function ModifyEditorView() {
       changeRating={changeRating}
       restoreMessage={restoreMessage}
       limitReached={totalTokens <= 0}
+      analysisData={analysisData}
+      isAnalysisRunning={isAnalysisRunning}
+      onRunAnalysis={handleRunAnalysis}
     />
   );
 }

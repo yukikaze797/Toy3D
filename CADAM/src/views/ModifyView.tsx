@@ -1,5 +1,7 @@
 import { ChatSection } from '@/components/chat/ChatSection';
 import { ParameterSection } from '@/components/parameter/ParameterSection';
+import { DebugAnalysisPanel } from '@/components/viewer/DebugAnalysisPanel';
+import { AnalysisResult } from '@/services/modifyChatService';
 import { Content, Message, Model, Parameter } from '@shared/types';
 import { useRef, useState, useMemo, useCallback } from 'react';
 import {
@@ -46,6 +48,10 @@ interface ModifyViewProps {
   setColor: (color: string) => void;
   changeParameters: (message: Message | null, parameters: Parameter[]) => void;
   stopGenerating?: () => void;
+  // Debug analysis props
+  analysisData: AnalysisResult | null;
+  isAnalysisRunning: boolean;
+  onRunAnalysis: () => void;
 }
 
 export default function ModifyView({
@@ -61,6 +67,9 @@ export default function ModifyView({
   limitReached = false,
   changeParameters,
   stopGenerating,
+  analysisData,
+  isAnalysisRunning,
+  onRunAnalysis,
 }: ModifyViewProps) {
   const isTabletOrMobile = useMediaQuery('(max-width: 1024px)');
   const { currentMessage } = useCurrentMessage();
@@ -189,6 +198,23 @@ export default function ModifyView({
 
           <PanelResizeHandle className="resize-handle group relative" />
           
+          {/* Debug Analysis Panel (between preview and parameters) */}
+          <Panel
+            defaultSize={20}
+            minSize={15}
+            maxSize={30}
+            id="debug-analysis-panel"
+            order={2}
+          >
+            <DebugAnalysisPanel
+              data={analysisData}
+              isRunning={isAnalysisRunning}
+              onAnalyze={onRunAnalysis}
+            />
+          </Panel>
+
+          <PanelResizeHandle className="resize-handle group relative" />
+          
           <Panel
             collapsible
             ref={parameterPanelRef}
@@ -198,7 +224,7 @@ export default function ModifyView({
             minSize={parametersPanelSizes.minSize}
             maxSize={parametersPanelSizes.maxSize}
             id="parameters-panel"
-            order={2}
+            order={3}
           >
             <div className="relative h-full bg-[#1e1e1e] border-l border-[#2a2a2a]">
               <ParameterSection
