@@ -5,7 +5,6 @@
 project_id = "cadam"
 
 [api]
-# 允许的CORS来源
 enabled = true
 port = 54321
 schemas = ["public", "storage", "graphql_public"]
@@ -30,7 +29,7 @@ verify_jwt = false
 
 [functions.parametric-chat]
 enabled = true
-verify_jwt = true
+verify_jwt = false
 
 [functions.stripe-create-checkout-session]
 enabled = true
@@ -44,6 +43,7 @@ verify_jwt = true
 enabled = true
 verify_jwt = true
 
+# 禁用遥测以避免本地开发时的 CORS 错误
 [functions.jackson-pollock]
 enabled = true
 verify_jwt = false
@@ -67,13 +67,14 @@ import_map = "./functions/fal-webhook/deno.json"
 
 [functions.creative-chat]
 enabled = true
-verify_jwt = true
+verify_jwt = false
 import_map = "./functions/creative-chat/deno.json"
 entrypoint = "./functions/creative-chat/index.ts"
 
 [functions.modify-chat]
 enabled = true
-verify_jwt = true
+verify_jwt = false
+import_map = "./functions/modify-chat/deno.json"
 
 [functions.reco]
 enabled = true

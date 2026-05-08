@@ -1,15 +1,25 @@
 import { useState } from 'react';
-import { ScrollArea } from '@/components/ui/scroll-area';
+import { cn } from '@/lib/utils';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { AnalysisResult } from '@/services/modifyChatService';
+import { VerificationResult } from '@/hooks/useModifyOpenSCAD';
 
 interface DebugAnalysisPanelProps {
   data: AnalysisResult | null;
   isRunning: boolean;
   onAnalyze: () => void;
+  // OpenSCAD 编译验证
+  openscadVerifications?: Map<string, VerificationResult>;
+  isOpenSCADCompiling?: boolean;
 }
 
-export function DebugAnalysisPanel({ data, isRunning, onAnalyze }: DebugAnalysisPanelProps) {
+export function DebugAnalysisPanel({
+  data,
+  isRunning,
+  onAnalyze,
+  openscadVerifications,
+  isOpenSCADCompiling,
+}: DebugAnalysisPanelProps) {
   const [activeTab, setActiveTab] = useState('images');
 
   return (
@@ -48,12 +58,34 @@ export function DebugAnalysisPanel({ data, isRunning, onAnalyze }: DebugAnalysis
             >
               📐 网格
             </TabsTrigger>
+            <TabsTrigger
+              value="openscad"
+              className="text-xs data-[state=active]:bg-[#2a2a2a] data-[state=active]:text-green-400 rounded-none relative"
+            >
+              🔧 验证
+              {isOpenSCADCompiling && (
+                <span className="absolute -top-0.5 -right-0.5 w-2 h-2 bg-green-400 rounded-full animate-pulse" />
+              )}
+              {!isOpenSCADCompiling && openscadVerifications && openscadVerifications.size > 0 && (
+                <span className="ml-1 text-[10px] text-gray-500">
+                  ({openscadVerifications.size})
+                </span>
+              )}
+            </TabsTrigger>
           </TabsList>
         </div>
 
         {/* Scrollable content area - min height 0 to allow flex shrink */}
         <div className="flex-1 overflow-y-auto min-h-0">
-          {!data && !isRunning && (
+          {isRunning && (
+            <div className="flex flex-col items-center justify-center h-full gap-3 p-6">
+              <div className="animate-spin h-8 w-8 border-2 border-blue-400 border-t-transparent rounded-full" />
+              <p className="text-sm text-gray-400">正在分析中...</p>
+            </div>
+          )}
+
+          {/* Empty state: only show when no data AND no verifications AND not running */}
+          {!data && !isRunning && (!openscadVerifications || openscadVerifications.size === 0) && (
             <div className="flex flex-col items-center justify-center h-full gap-4 p-6">
               <p className="text-sm text-gray-500 text-center">
                 尚未加载分析数据<br />
@@ -62,14 +94,7 @@ export function DebugAnalysisPanel({ data, isRunning, onAnalyze }: DebugAnalysis
             </div>
           )}
 
-          {isRunning && (
-            <div className="flex flex-col items-center justify-center h-full gap-3 p-6">
-              <div className="animate-spin h-8 w-8 border-2 border-blue-400 border-t-transparent rounded-full" />
-              <p className="text-sm text-gray-400">正在分析中...</p>
-            </div>
-          )}
-
-          {data && !isRunning && (
+          {!isRunning && (data || (openscadVerifications && openscadVerifications.size > 0)) && (
             <>
               {/* Images tab: only depth images (filter out mono) */}
               {activeTab === 'images' && (
@@ -194,6 +219,100 @@ export function DebugAnalysisPanel({ data, isRunning, onAnalyze }: DebugAnalysis
                       {data.execution_time_ms ? (data.execution_time_ms / 1000).toFixed(1) : '?'}s
                     </p>
                   </div>
+                </div>
+              )}
+
+              {/* OpenSCAD Verification tab */}
+              {activeTab === 'openscad' && (
+                <div className="p-4 space-y-4">
+                  {/* Compiling state */}
+                  {isOpenSCADCompiling && (
+                    <div className="flex flex-col items-center justify-center py-8 gap-3">
+                      <div className="animate-spin h-8 w-8 border-2 border-green-400 border-t-transparent rounded-full" />
+                      <p className="text-sm text-gray-400">正在编译 OpenSCAD 并渲染六视图...</p>
+                    </div>
+                  )}
+
+                  {/* No verifications yet */}
+                  {!isOpenSCADCompiling && (!openscadVerifications || openscadVerifications.size === 0) && (
+                    <div className="flex flex-col items-center justify-center py-8 gap-2">
+                      <p className="text-sm text-gray-500 text-center">
+                        AI 助手回复后自动编译验证<br />
+                        <span className="text-xs text-gray-600">需包含 artifact.code 或 ```openscad 代码块</span>
+                      </p>
+                    </div>
+                  )}
+
+                  {/* Verification results */}
+                  {openscadVerifications && openscadVerifications.size > 0 && (
+                    <div className="space-y-4">
+                      {Array.from(openscadVerifications.values()).map((v) => (
+                        <div
+                          key={v.messageId}
+                          className="bg-[#0a0a0a] rounded-lg border border-[#333] overflow-hidden"
+                        >
+                          {/* Status header */}
+                          <div className={cn(
+                            "px-3 py-2 border-b border-[#333] flex items-center gap-2",
+                            v.status === 'compiling' && "bg-green-900/20",
+                            v.status === 'success' && "bg-green-900/20",
+                            v.status === 'error' && "bg-red-900/20",
+                          )}>
+                            {v.status === 'compiling' && (
+                              <div className="animate-spin h-3 w-3 border border-green-400 border-t-transparent rounded-full" />
+                            )}
+                            {v.status === 'success' && <span className="text-green-400 text-xs">✅</span>}
+                            {v.status === 'error' && <span className="text-red-400 text-xs">❌</span>}
+                            <span className={cn(
+                              "text-xs font-medium",
+                              v.status === 'success' && "text-green-400",
+                              v.status === 'error' && "text-red-400",
+                              v.status === 'compiling' && "text-green-400",
+                            )}>
+                              {v.status === 'success' && '编译成功'}
+                              {v.status === 'error' && '编译失败'}
+                              {v.status === 'compiling' && '编译中...'}
+                            </span>
+                            <span className="text-[10px] text-gray-600 ml-auto">
+                              {v.renderImages.length} 视图
+                            </span>
+                          </div>
+
+                          {/* Error message */}
+                          {v.status === 'error' && v.error && (
+                            <div className="px-3 py-2 bg-red-900/10">
+                              <pre className="text-[10px] text-red-300 font-mono whitespace-pre-wrap break-all max-h-24 overflow-y-auto">
+                                {v.error}
+                              </pre>
+                            </div>
+                          )}
+
+                          {/* Success: show render images */}
+                          {v.status === 'success' && v.renderImages.length > 0 && (
+                            <div className="p-2">
+                              <div className="grid grid-cols-3 gap-1">
+                                {v.renderImages.map((img, idx) => (
+                                  <div key={idx} className="bg-[#1a1a1a] rounded overflow-hidden border border-[#2a2a2a]">
+                                    <img
+                                      src={`data:image/png;base64,${img.base64}`}
+                                      alt={img.direction || `View ${idx}`}
+                                      className="w-full h-auto"
+                                      title={img.direction || `Render ${idx}`}
+                                    />
+                                    {img.direction && (
+                                      <div className="px-1 py-0.5">
+                                        <p className="text-[9px] text-gray-500 truncate">{img.direction}</p>
+                                      </div>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
             </>

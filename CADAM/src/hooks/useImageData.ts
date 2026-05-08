@@ -13,10 +13,10 @@ export function useImageData(id: string) {
         .from('images')
         .select('*')
         .eq('id', id)
-        .single()
+        .maybeSingle()
         .overrideTypes<{
           prompt: Prompt;
-        }>();
+        } | null>();
 
       if (error) {
         throw error;
@@ -34,7 +34,7 @@ export function useImageData(id: string) {
 
   const urlQuery = useQuery({
     queryKey: ['image', conversation.user_id, conversation.id, id],
-    enabled: dataQuery.data?.status === 'success',
+    enabled: dataQuery.data?.status === 'success' ? true : false,
     queryFn: async () => {
       const reader = new FileReader();
       const { data } = await supabase.storage
@@ -65,20 +65,20 @@ export function useImagesData(ids: string[]) {
       queryKey: ['imageData', conversation.user_id, conversation.id, id],
       enabled: !!id,
       queryFn: async () => {
-        const { data, error } = await supabase
-          .from('images')
-          .select('*')
-          .eq('id', id)
-          .single()
-          .overrideTypes<{
-            prompt: Prompt;
-          }>();
+      const { data, error } = await supabase
+        .from('images')
+        .select('*')
+        .eq('id', id)
+        .maybeSingle()
+        .overrideTypes<{
+          prompt: Prompt;
+        } | null>();
 
-        if (error) {
-          throw error;
-        }
+      if (error) {
+        throw error;
+      }
 
-        return data;
+      return data;
       },
     })),
   });
@@ -88,7 +88,7 @@ export function useImagesData(ids: string[]) {
       queryKey: ['image', conversation.user_id, conversation.id, id],
       enabled: dataQueries.some(
         (query) =>
-          query.data && query.data.id === id && query.data.status === 'success',
+          query.data != null && query.data.id === id && query.data.status === 'success',
       ),
       queryFn: async () => {
         const reader = new FileReader();

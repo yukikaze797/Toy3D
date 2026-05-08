@@ -16,6 +16,7 @@ import { Button } from '@/components/ui/button';
 import { ChevronsRight } from 'lucide-react';
 import { TreeNode } from '@shared/Tree';
 import { ParametricPreviewSection } from '@/components/viewer/ParametricPreviewSection';
+import { VerificationResult } from '@/hooks/useModifyOpenSCAD';
 
 // Panel size constants inherited from ParametricView
 const PANEL_SIZES = {
@@ -52,6 +53,9 @@ interface ModifyViewProps {
   analysisData: AnalysisResult | null;
   isAnalysisRunning: boolean;
   onRunAnalysis: () => void;
+  // OpenSCAD verification props
+  openscadVerifications?: Map<string, VerificationResult>;
+  isOpenSCADCompiling?: boolean;
 }
 
 export default function ModifyView({
@@ -70,6 +74,8 @@ export default function ModifyView({
   analysisData,
   isAnalysisRunning,
   onRunAnalysis,
+  openscadVerifications,
+  isOpenSCADCompiling,
 }: ModifyViewProps) {
   const isTabletOrMobile = useMediaQuery('(max-width: 1024px)');
   const { currentMessage } = useCurrentMessage();
@@ -210,6 +216,8 @@ export default function ModifyView({
               data={analysisData}
               isRunning={isAnalysisRunning}
               onAnalyze={onRunAnalysis}
+              openscadVerifications={openscadVerifications}
+              isOpenSCADCompiling={isOpenSCADCompiling}
             />
           </Panel>
 

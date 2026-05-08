@@ -132,89 +132,115 @@ export async function formatUserMessage(
     const imageFiles = message.content.images.map(
       (imageId) => `${userId}/${conversationId}/${imageId}`,
     );
-    const base64Images = await getBase64Images(
-      supabaseClient,
-      'images',
-      imageFiles,
-    );
 
-    if (base64Images.length > 0) {
-      parts.push({
-        type: 'text',
-        text: `Reference images (IDs: ${message.content.images.join(', ')}):`,
-      });
-      parts.push(
-        ...base64Images.map((image) => ({
-          type: 'image' as const,
-          source: {
-            type: 'base64' as const,
-            media_type: image.mediaType as
-              | 'image/jpeg'
-              | 'image/png'
-              | 'image/gif'
-              | 'image/webp',
-            data: image.data.split(',')[1],
-          },
-        })),
+    // Conditionally use signed URLs for images if fallback is active, otherwise use base64
+    // Fallback APIs might have limitations on the size of base64 images.
+    const useSignedUrls = isOpenRouterFailed() && isFallbackConfigured();
+
+    if (useSignedUrls) {
+      const imageUrls = await getSignedUrls(
+        supabaseClient,
+        'images',
+        imageFiles,
       );
+
+      if (imageUrls.length > 0) {
+        parts.push({
+          type: 'text',
+          text: `Reference images (IDs: ${message.content.images.join(', ')}):`,
+        });
+        parts.push(
+          ...imageUrls.map((url) => ({
+            type: 'image' as const,
+            source: {
+              type: 'url' as const,
+              url: url,
+            },
+          })),
+        );
+      } else {
+        parts.push({
+          type: 'text',
+          text: `User uploaded ${message.content.images.length} reference image(s) with IDs: ${message.content.images.join(', ')}`,
+        });
+      }
     } else {
-      parts.push({
-        type: 'text',
-        text: `User uploaded ${message.content.images.length} reference image(s) with IDs: ${message.content.images.join(', ')}`,
-      });
+      const base64Images = await getBase64Images(
+        supabaseClient,
+        'images',
+        imageFiles,
+      );
+
+      if (base64Images.length > 0) {
+        parts.push({
+          type: 'text',
+          text: `Reference images (IDs: ${message.content.images.join(', ')}):`,
+        });
+        parts.push(
+          ...base64Images.map((image) => ({
+            type: 'image' as const,
+            source: {
+              type: 'base64' as const,
+              media_type: image.mediaType as
+                | 'image/jpeg'
+                | 'image/png'
+                | 'image/gif'
+                | 'image/webp',
+              data: image.data.split(',')[1],
+            },
+          })),
+        );
+      } else {
+        parts.push({
+          type: 'text',
+          text: `User uploaded ${message.content.images.length} reference image(s) with IDs: ${message.content.images.join(', ')}`,
+        });
+      }
     }
   }
 
   // Handle mesh uploads with parametric enrichments (bounding box + render images)
   if (message.content.mesh && message.content.meshBoundingBox) {
-    const bbox = message.content.meshBoundingBox;
     const filename = message.content.meshFilename || 'model.stl';
 
-    const modelHeight = bbox.y;
-    const modelWidth = bbox.x;
-    const modelDepth = bbox.z;
-
-    const instruction = `User uploaded a 3D model (STL file): "${filename}"
-
-**MODEL DIMENSIONS (CRITICAL FOR POSITIONING):**
-- Width (X): ${modelWidth.toFixed(1)}mm
-- Height (Z after rotation): ${modelHeight.toFixed(1)}mm
-- Depth (Y after rotation): ${modelDepth.toFixed(1)}mm
-
-The model is CENTERED at origin. After rotation:
-- TOP of model is at Z = +${(modelHeight / 2).toFixed(1)}mm
-- BOTTOM of model is at Z = -${(modelHeight / 2).toFixed(1)}mm
-
-YOU MUST USE import("${filename}") TO INCLUDE THE USER'S MODEL.
-
-**POSITIONING OBJECTS (CRITICAL):**
-- To place something ON TOP (like a hat): translate to Z = ${(modelHeight / 2).toFixed(1)} or higher
-- To place something BELOW (like a stand): translate to Z = -${(modelHeight / 2).toFixed(1)} or lower
-- Objects should NOT intersect the model unless cutting with difference()
-
-**ORIENTATION:**
-Use rotation_x = 90 to stand the model upright (matching the render images).
-
-EXAMPLE - Adding a hat on top:
-rotation_x = 90;
-rotation_y = 0;
-rotation_z = 0;
-hat_pos_z = ${(modelHeight / 2 + 5).toFixed(0)}; // Above model top
-$fn = 64;
-
-union() {
-    rotate([rotation_x, rotation_y, rotation_z])
-        import("${filename}");
-    translate([0, 0, hat_pos_z])
-        cylinder(h=10, d1=20, d2=5); // Hat above the model
-}
-
-The render images show the model from: isometric, top, front, right views.`;
+    // Simplify message for fallback API to avoid complexity/size issues
+    const useSignedUrls = isOpenRouterFailed() && isFallbackConfigured();
+    const instruction = `User uploaded a 3D model (STL file): "${filename}"`;
 
     parts.push({
       type: 'text',
       text: instruction,
     });
+
+    // Include preview image as base64 if available (and not using signed URLs)
+    if (!useSignedUrls) {
+      const previewSignedUrl = await getSignedUrl(
+        supabaseClient,
+        'images',
+        `${userId}/${conversationId}/preview-${message.content.mesh.id}`,
+      );
+      if (previewSignedUrl) {
+        const base64Preview = await getBase64Images(supabaseClient, 'images', [
+          `${userId}/${conversationId}/preview-${message.content.mesh.id}`,
+        ]);
+        if (base64Preview.length > 0) {
+          parts.push(
+            ...base64Preview.map((image) => ({
+              type: 'image' as const,
+              source: {
+                type: 'base64' as const,
+                media_type: image.mediaType as
+                  | 'image/jpeg'
+                  | 'image/png'
+                  | 'image/gif'
+                  | 'image/webp',
+                data: image.data.split(',')[1],
+              },
+            })),
+          );
+        }
+      }
+    }
   } else if (message.content.mesh) {
     // Mesh without bounding box — simple preview (like creative mode)
     const previewSignedUrl = await getSignedUrl(

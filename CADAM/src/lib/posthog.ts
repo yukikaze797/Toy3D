@@ -9,8 +9,9 @@ const POSTHOG_HOST = import.meta.env.VITE_SUPABASE_URL
 let isInitialized = false;
 
 export const initPostHog = () => {
-  if (!POSTHOG_KEY) {
-    console.warn('PostHog key not configured. Analytics disabled.');
+  // Skip PostHog init if key is missing or a placeholder (e.g. "<Test PostHog Project Key>")
+  if (!POSTHOG_KEY || POSTHOG_KEY.startsWith('<') || POSTHOG_KEY === '') {
+    console.warn('PostHog key not configured or is a placeholder. Analytics disabled.');
     return;
   }
 

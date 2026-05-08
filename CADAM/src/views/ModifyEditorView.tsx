@@ -13,6 +13,7 @@ import {
   useChangeRatingMutation,
 } from '@/services/messageService';
 import { analyzeAssemblyFeatures, AnalysisResult } from '@/services/modifyChatService';
+import { useModifyOpenSCAD } from '@/hooks/useModifyOpenSCAD';
 import { useAuth } from '@/contexts/AuthContext';
 import { useMeshFiles } from '@/contexts/MeshFilesContext';
 import Tree from '@shared/Tree';
@@ -36,6 +37,33 @@ export function ModifyEditorView() {
 
   const { getLatestSTLFile, getSTLFileByName, clearConversationFiles } = useMeshFiles();
   const prevConvIdRef = useRef<string | null>(null);
+
+  const { data: messages = [] } = useMessagesQuery();
+
+  const lastMessage = useMemo(() => {
+    if (conversation.current_message_leaf_id) {
+      return messages.find(
+        (msg) => msg.id === conversation.current_message_leaf_id,
+      );
+    }
+    return messages[messages.length - 1];
+  }, [messages, conversation.current_message_leaf_id]);
+
+  const messageTree = useMemo(() => {
+    return new Tree<Message>(messages);
+  }, [messages]);
+
+  const currentMessageBranch = useMemo(() => {
+    return messageTree.getPath(lastMessage?.id ?? '');
+  }, [lastMessage, messageTree]);
+
+  // ---- OpenSCAD 编译验证（Modify 模式闭环） ----
+  const currentMsgId = currentMessage?.id;
+  const {
+    verifications: openscadVerifications,
+    getVerification: getOpenSCADVerification,
+    isCompiling: isOpenSCADCompiling,
+  } = useModifyOpenSCAD(currentMessageBranch, currentMsgId);
 
   // 切换对话时清除旧会话的 STL 文件缓存
   useEffect(() => {
@@ -120,25 +148,6 @@ export function ModifyEditorView() {
   const isLoading =
     !!isSending || isRetryingMessage || isSendingMessage || isEditingMessage;
 
-  const { data: messages = [] } = useMessagesQuery();
-
-  const lastMessage = useMemo(() => {
-    if (conversation.current_message_leaf_id) {
-      return messages.find(
-        (msg) => msg.id === conversation.current_message_leaf_id,
-      );
-    }
-    return messages[messages.length - 1];
-  }, [messages, conversation.current_message_leaf_id]);
-
-  const messageTree = useMemo(() => {
-    return new Tree<Message>(messages);
-  }, [messages]);
-
-  const currentMessageBranch = useMemo(() => {
-    return messageTree.getPath(lastMessage?.id ?? '');
-  }, [lastMessage, messageTree]);
-
   useEffect(() => {
     if (lastMessage?.role === 'user' && isLoading) {
       currentProcessingMessageRef.current = lastMessage.id;
@@ -220,24 +229,26 @@ export function ModifyEditorView() {
   }, [lastMessage, handleRunAnalysis, getLatestSTLFile]);
 
   return (
-    <ModifyView
-      messages={currentMessageBranch}
-      sendMessage={sendMessage}
-      editMessage={editMessage}
-      retryMessage={retryMessage}
-      isLoading={isLoading}
-      currentOutput={currentOutput}
-      setCurrentOutput={setCurrentOutput}
-      color={color}
-      setColor={setColor}
-      changeParameters={changeParameters}
-      stopGenerating={stopGenerating}
-      changeRating={changeRating}
-      restoreMessage={restoreMessage}
-      limitReached={totalTokens <= 0}
-      analysisData={analysisData}
-      isAnalysisRunning={isAnalysisRunning}
-      onRunAnalysis={handleRunAnalysis}
-    />
+        <ModifyView
+          messages={currentMessageBranch}
+          sendMessage={sendMessage}
+          editMessage={editMessage}
+          retryMessage={retryMessage}
+          isLoading={isLoading}
+          currentOutput={currentOutput}
+          setCurrentOutput={setCurrentOutput}
+          color={color}
+          setColor={setColor}
+          changeParameters={changeParameters}
+          stopGenerating={stopGenerating}
+          changeRating={changeRating}
+          restoreMessage={restoreMessage}
+          limitReached={totalTokens <= 0}
+          analysisData={analysisData}
+          isAnalysisRunning={isAnalysisRunning}
+          onRunAnalysis={handleRunAnalysis}
+          openscadVerifications={openscadVerifications}
+          isOpenSCADCompiling={isOpenSCADCompiling}
+        />
   );
 }

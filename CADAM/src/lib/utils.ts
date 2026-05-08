@@ -312,7 +312,7 @@ export function getBackupModel({
     return parentMessage.content.model;
   }
   if (type === 'parametric') {
-    return 'fast';
+    return 'anthropic/claude-sonnet-4.6';
   } else {
     return 'quality';
   }

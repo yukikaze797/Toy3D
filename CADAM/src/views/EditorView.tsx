@@ -1,6 +1,6 @@
 import { supabase } from '@/lib/supabase';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useNavigate, useParams, useLocation } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
 import { Loader2 } from 'lucide-react';
 import { CreativeEditorView } from './CreativeEditorView';
@@ -19,7 +19,21 @@ export default function EditorView() {
   const queryClient = useQueryClient();
   const [currentMessage, setCurrentMessage] = useState<Message | null>(null);
   const [images, setImages] = useState<MessageItem[]>([]);
-  const [mesh, setMesh] = useState<MessageItem | null>(null);
+  const location = useLocation();
+  const locationState = location.state as { meshId?: string; meshFileType?: string } | undefined;
+
+  // 从路由 state 初始化 mesh（PromptView 导航时传入）
+  const [mesh, setMesh] = useState<MessageItem | null>(() => {
+    if (locationState?.meshId) {
+      return {
+        id: locationState.meshId,
+        isUploading: false,
+        source: 'upload' as const,
+        fileType: (locationState.meshFileType || 'stl') as 'stl' | 'glb' | 'obj' | 'fbx',
+      };
+    }
+    return null;
+  });
   const navigate = useNavigate();
 
   const { data: conversation, isLoading: isConversationLoading } = useQuery({

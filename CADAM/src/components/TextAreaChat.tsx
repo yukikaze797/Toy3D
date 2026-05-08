@@ -775,6 +775,18 @@ function TextAreaChat({
     if (hasNoContent || isLoading || hasUploadingImages) {
       return;
     }
+
+    // 🟢 守卫：modify 模式必须有 mesh 才能提交，否则强制修正为 parametric
+    // 同时打印调用栈来追踪调用来源
+    if (type === 'modify' && !mesh) {
+      console.warn('🟡 [handleSubmit] Blocked: type=modify but no mesh! Stack:', new Error().stack);
+      console.warn('🟡 [handleSubmit] type:', type, 'mesh:', mesh);
+      onTypeChange?.('parametric');
+      return;
+    }
+    if (type === 'modify') {
+      console.warn('🟢 [handleSubmit] type=modify and mesh exists, proceeding');
+    }
     let content: Content = {
       ...(input.trim() !== '' && { text: input.trim() }),
       ...(images.length > 0 && { images: images.map((img) => img.id) }),
@@ -826,6 +838,11 @@ function TextAreaChat({
 
       if (error) throw error;
 
+      // 不在此处插入 images DB 记录——因为 FK 约束需要 conversation 已存在。
+      // conversation 尚未创建（懒创建，用户点击提交时 PromptView.handleGenerate 才创建）。
+      // DB 记录将在 handleGenerate 中 conversation 创建后统一补插。
+      console.log(`[uploadImageAsync] Image uploaded to storage: ${id}, DB record deferred to handleGenerate`);
+
       const reader = new FileReader();
       const urlPromise = new Promise((resolve) => {
         reader.onload = () => {
@@ -860,30 +877,14 @@ function TextAreaChat({
 
       if (error) throw error;
 
-      // Create a record in the meshes table immediately so previews can work before submit
-      const { error: dbError } = await supabase.from('meshes').upsert({
-        id: id,
-        user_id: conversation.user_id,
-        conversation_id: conversation.id,
-        status: 'success',
-        file_type: fileExtension,
-        prompt: { text: `User uploaded ${fileExtension}` }
-      });
+      // 不在此处插入 meshes DB 记录——因为 FK 约束需要 conversation 已存在。
+      // conversation 尚未创建（懒创建，用户点击提交时 PromptView.handleGenerate 才创建）。
+      // DB 记录将在 handleGenerate 中 conversation 创建后统一补插。
+      console.log(`[uploadMeshAsync] Mesh uploaded to storage: ${id}.${fileExtension}, DB record deferred to handleGenerate`);
 
-      if (dbError) console.error('Error creating mesh record:', dbError);
-
-      // Check if preview exists in storage
       const previewPath = `${conversation.user_id}/${conversation.id}/preview-${id}`;
 
-      const { data } = await supabase.storage
-        .from('images')
-        .createSignedUrl(previewPath, 60 * 60); // 1 hour expiry
-
-      if (data && data.signedUrl) {
-        return data.signedUrl;
-      }
-
-      // If preview doesn't exist, generate it with the correct file type
+      // Generate preview from the uploaded mesh file
       const preview = await generatePreview(file, fileExtension);
 
       // Only upload if the current user is the conversation owner
@@ -1403,6 +1404,10 @@ function TextAreaChat({
       }
     }
     setMesh(null);
+    // 🟢 移除 STL 后自动退出 modify 模式，回到 parametric
+    if (type === 'modify') {
+      onTypeChange?.('parametric');
+    }
   };
 
   const handleImageRemoved = async (image: MessageItem) => {
@@ -1937,11 +1942,13 @@ function TextAreaChat({
                     //   );
                     // }}
                       onClick={() => {
+                        // modify 模式只能通过上传 STL 进入，不在手动循环中
                         if (type === 'parametric') {
                           onTypeChange('creative');
                         } else if (type === 'creative') {
-                          onTypeChange('modify');
+                          onTypeChange('parametric');
                         } else {
+                          // 在 modify 模式时，点一下回到 parametric
                           onTypeChange('parametric');
                         }
                       }}
@@ -1953,8 +1960,6 @@ function TextAreaChat({
                 <TooltipContent>
                   {type === 'parametric'
                     ? 'Switch to Creative mode'
-                    :  type === 'creative'
-                    ? 'Modify mode'
                     : 'Switch to Parametric mode'}
                 </TooltipContent>
               </Tooltip>

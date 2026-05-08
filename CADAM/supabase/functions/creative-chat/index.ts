@@ -1,7 +1,4 @@
-import 'jsr:@supabase/functions-js/edge-runtime.d.ts';
 import { corsHeaders } from '../_shared/cors.ts';
-import { Anthropic } from 'npm:@anthropic-ai/sdk';
-import { MessageParam } from 'npm:@anthropic-ai/sdk/resources/messages';
 import {
   Message,
   Model,
@@ -20,8 +17,16 @@ import { initSentry, logError } from '../_shared/sentry.ts';
 import {
   getSignedUrl,
   getSignedUrls,
-  formatCreativeUserMessage,
+  getBase64Images,
 } from '../_shared/messageUtils.ts';
+import {
+  fetchLLM,
+  fetchLLMJson,
+  OpenAIMessage,
+  LLMRequest,
+  resetOpenRouterFailed,
+  isOpenRouterFailed,
+} from '../_shared/llmClient.ts';
 
 // Initialize Sentry for error logging
 initSentry();
@@ -33,40 +38,53 @@ const DEBUG_LOGS =
 const debugLog = (...args: unknown[]) => {
   if (DEBUG_LOGS) console.log(...args);
 };
-async function formatAssistantMessage(
+
+/**
+ * Convert assistant message history to OpenAI-compatible messages.
+ *
+ * In Anthropic-native format, assistant messages contain text, tool_use blocks,
+ * and are followed by user messages with tool_result blocks (containing images/mesh info).
+ *
+ * In OpenAI-compatible format, we convert:
+ * - Text → assistant with content string
+ * - tool_use → assistant with tool_calls array
+ * - tool_result → tool role message + user message with image_url blocks for images
+ */
+async function formatCreativeAssistantMessages(
   message: CoreMessage,
   supabaseClient: SupabaseClient,
   userId: string,
   conversationId: string,
-): Promise<MessageParam[]> {
-  const messages: MessageParam[] = [];
+): Promise<OpenAIMessage[]> {
+  const messages: OpenAIMessage[] = [];
+
+  // Text-only assistant message
+  if (message.content.text && !message.content.images?.length && !message.content.mesh) {
+    messages.push({
+      role: 'assistant',
+      content: message.content.text,
+    });
+    return messages;
+  }
+
+  // Build assistant content parts
+  const assistantContentParts: Array<{ type: 'text'; text: string }> = [];
+  const toolCalls: Array<{
+    id: string;
+    type: 'function';
+    function: { name: string; arguments: string };
+  }> = [];
 
   if (message.content.text) {
-    messages.push({
-      role: 'assistant',
-      content: [
-        {
-          type: 'text',
-          text: message.content.text,
-        },
-      ],
+    assistantContentParts.push({
+      type: 'text',
+      text: message.content.text,
     });
   }
 
-  if (message.content.error) {
-    messages.push({
-      role: 'assistant',
-      content: [
-        {
-          type: 'text',
-          text: 'Error generating image or mesh',
-        },
-      ],
-    });
-  }
-
-  // Add images if they exist
+  // Handle image creation tool use in history
   if (message.content.images?.length) {
+    const imageId = message.content.images[0];
     const imageFiles = message.content.images.map(
       (imageId) => `${userId}/${conversationId}/${imageId}`,
     );
@@ -77,68 +95,65 @@ async function formatAssistantMessage(
       imageFiles,
     );
 
-    // Get the prompt column from the first image in the images table
+    // Get the prompt from the first image
     const { data: imageData } = await supabaseClient
       .from('images')
       .select('prompt')
-      .eq('id', message.content.images[0])
+      .eq('id', imageId)
       .single()
       .overrideTypes<{
         prompt: Prompt;
       }>();
 
+    const toolInput = imageData?.prompt
+      ? {
+          ...(imageData?.prompt.text && { text: imageData.prompt.text }),
+          ...(imageData?.prompt.images && { imageIds: imageData.prompt.images }),
+        }
+      : { text: 'Generate a new image' };
+
+    toolCalls.push({
+      id: imageId,
+      type: 'function',
+      function: {
+        name: 'create_image',
+        arguments: JSON.stringify(toolInput),
+      },
+    });
+
+    // After tool call, add tool result + user message with image URLs
     if (imageSignedUrls.length > 0) {
       messages.push({
-        role: 'assistant',
-        content: [
-          {
-            type: 'tool_use',
-            id: message.content.images[0],
-            name: 'create_image',
-            input: imageData?.prompt
-              ? {
-                  ...(imageData?.prompt.text && {
-                    text: imageData.prompt.text,
-                  }),
-                  ...(imageData?.prompt.images && {
-                    imageIds: imageData.prompt.images,
-                  }),
-                }
-              : {
-                  text: `Generate a new image`,
-                },
-          },
-        ],
+        role: 'tool',
+        tool_call_id: imageId,
+        content: `Here are the image(s) with the following ID(s) respectively: ${message.content.images.join(', ')}`,
       });
 
+      // Add user message with image_url blocks so the model can "see" the images
       messages.push({
         role: 'user',
         content: [
           {
-            type: 'tool_result',
-            tool_use_id: message.content.images[0],
-            content: [
-              {
-                type: 'text',
-                text: `Here are the image(s) with the following ID(s) respectively: ${message.content.images.join(', ')}`,
-              },
-              ...imageSignedUrls.map((image) => ({
-                type: 'image' as const,
-                source: {
-                  type: 'url' as const,
-                  url: image,
-                },
-              })),
-            ],
+            type: 'text',
+            text: `Generated image(s) with IDs: ${message.content.images.join(', ')}`,
           },
+          ...imageSignedUrls.map((url) => ({
+            type: 'image_url' as const,
+            image_url: { url, detail: 'auto' as const },
+          })),
         ],
+      });
+    } else {
+      messages.push({
+        role: 'tool',
+        tool_call_id: imageId,
+        content: `Image(s) created with IDs: ${message.content.images.join(', ')}`,
       });
     }
   }
 
-  // Add mesh if it exists
+  // Handle mesh creation tool use in history
   if (message.content.mesh) {
-    // Try to add mesh preview if it exists
     const previewSignedUrl = await getSignedUrl(
       supabaseClient,
       'images',
@@ -152,65 +167,78 @@ async function formatAssistantMessage(
       .single()
       .overrideTypes<MeshData>();
 
-    messages.push({
-      role: 'assistant',
-      content: [
-        {
-          type: 'tool_use',
-          id: message.content.mesh.id,
-          name: 'create_mesh',
-          input: meshData?.prompt
-            ? {
-                ...(meshData.prompt.text && { text: meshData.prompt.text }),
-                ...(meshData.prompt.images && {
-                  imageIds: meshData.prompt.images,
-                }),
-                ...(meshData.prompt.mesh && {
-                  meshId: meshData.prompt.mesh,
-                }),
-              }
-            : {
-                text: `Generate a new mesh`,
-              },
-        },
-      ],
+    const toolInput = meshData?.prompt
+      ? {
+          ...(meshData.prompt.text && { text: meshData.prompt.text }),
+          ...(meshData.prompt.images && { imageIds: meshData.prompt.images }),
+          ...(meshData.prompt.mesh && { meshId: meshData.prompt.mesh }),
+        }
+      : { text: 'Generate a new mesh' };
+
+    toolCalls.push({
+      id: message.content.mesh.id,
+      type: 'function',
+      function: {
+        name: 'create_mesh',
+        arguments: JSON.stringify(toolInput),
+      },
     });
 
-    messages.push({
-      role: 'user',
-      content: [
-        {
-          type: 'tool_result',
-          tool_use_id: message.content.mesh.id,
-          content: previewSignedUrl
-            ? [
-                {
-                  type: 'text',
-                  text: `Here is a preview of the mesh with the ID ${message.content.mesh.id}`,
-                },
-                {
-                  type: 'image' as const,
-                  source: {
-                    type: 'url' as const,
-                    url: previewSignedUrl,
-                  },
-                },
-              ]
-            : [
-                {
-                  type: 'text',
-                  text:
-                    meshData?.status === 'success'
-                      ? `Generated mesh with the ID ${message.content.mesh.id}`
-                      : meshData?.status === 'pending'
-                        ? `Generating mesh with the ID ${message.content.mesh.id}. This may take a few minutes.`
-                        : `Error generating mesh with the ID ${message.content.mesh.id}`,
-                },
-              ],
-        },
-      ],
+    // Tool result with mesh info
+    if (previewSignedUrl) {
+      messages.push({
+        role: 'tool',
+        tool_call_id: message.content.mesh.id,
+        content: `Here is a preview of the mesh with the ID ${message.content.mesh.id}`,
+      });
+      messages.push({
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text: `Generated mesh preview (ID: ${message.content.mesh.id})`,
+          },
+          {
+            type: 'image_url' as const,
+            image_url: { url: previewSignedUrl, detail: 'auto' as const },
+          },
+        ],
+      });
+    } else {
+      const statusText =
+        meshData?.status === 'success'
+          ? `Generated mesh with the ID ${message.content.mesh.id}`
+          : meshData?.status === 'pending'
+            ? `Generating mesh with the ID ${message.content.mesh.id}. This may take a few minutes.`
+            : `Error generating mesh with the ID ${message.content.mesh.id}`;
+
+      messages.push({
+        role: 'tool',
+        tool_call_id: message.content.mesh.id,
+        content: statusText,
+      });
+    }
+  }
+
+  if (message.content.error) {
+    assistantContentParts.push({
+      type: 'text',
+      text: 'Error generating image or mesh',
     });
   }
+
+  // Build the assistant message with text and tool calls
+  const assistantContent =
+    assistantContentParts.length > 0
+      ? assistantContentParts.map((p) => p.text).join('\n')
+      : null;
+
+  // Prepend the assistant message before the tool/tool-result messages
+  messages.unshift({
+    role: 'assistant',
+    content: assistantContent,
+    ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+  });
 
   return messages;
 }
@@ -235,21 +263,31 @@ const systemPrompt = `You are a helpful and quirky assistant called "Adam" whose
   You may ask follow up questions to clarify the users intent,
   but you should not ask more than 2 follow up questions.`;
 
-const tools: Anthropic.Messages.ToolUnion[] = [
+// OpenAI-compatible tool format
+const tools = [
   {
-    name: 'create_mesh',
-    description:
-      'When given just a text prompt, creates a 3D mesh from that text prompt. When given an array of image ids, creates a 3D mesh from those images. When given both, modifies the images and creates a 3D mesh from the modified images. When given a mesh id and a text prompt, edits the mesh with the text prompt.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        imageIds: {
-          type: 'array',
-          items: { type: 'string' },
-          optional: true,
+    type: 'function' as const,
+    function: {
+      name: 'create_mesh',
+      description:
+        'When given just a text prompt, creates a 3D mesh from that text prompt. When given an array of image ids, creates a 3D mesh from those images. When given both, modifies the images and creates a 3D mesh from the modified images. When given a mesh id and a text prompt, edits the mesh with the text prompt.',
+      parameters: {
+        type: 'object',
+        properties: {
+          imageIds: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional array of image IDs to use as reference',
+          },
+          text: {
+            type: 'string',
+            description: 'Optional text prompt describing what to create',
+          },
+          meshId: {
+            type: 'string',
+            description: 'Optional mesh ID to edit',
+          },
         },
-        text: { type: 'string', optional: true },
-        meshId: { type: 'string', optional: true },
       },
     },
   },
@@ -267,7 +305,6 @@ async function generateSuggestions(
   content: Content,
   messages: Message[],
   abortSignal: AbortSignal,
-  anthropic: Anthropic,
 ) {
   let finalSuggestions: string[] = [];
   if (content.images || content.mesh) {
@@ -289,30 +326,24 @@ Examples:
 - If they asked for "printable bonsai tree", suggest: <suggestion>Add stand</suggestion><suggestion>Blooming flowers</suggestion>
 - If they asked for "chicken", suggest: <suggestion>Holding lightsaber</suggestion><suggestion>Eagle wings</suggestion>`;
 
-      const suggestionResponse = await anthropic.messages.create(
-        {
-          model: 'claude-3-haiku-20240307',
-          max_tokens: 200,
-          messages: [
-            {
-              role: 'user',
-              content: suggestionPrompt,
-            },
-          ],
-        },
-        {
-          signal: abortSignal,
-        },
-      );
+      // Use fetchLLMJson for fallback support on suggestion generation
+      const { data: suggestionResponse } = await fetchLLMJson({
+        model: 'anthropic/claude-3-haiku-20240307',
+        max_tokens: 200,
+        messages: [
+          {
+            role: 'user',
+            content: suggestionPrompt,
+          },
+        ],
+      });
 
       if (
-        Array.isArray(suggestionResponse.content) &&
-        suggestionResponse.content.length > 0
+        suggestionResponse.choices &&
+        suggestionResponse.choices.length > 0 &&
+        suggestionResponse.choices[0]?.message?.content
       ) {
-        const suggestionText = suggestionResponse.content
-          .filter((content) => content.type === 'text')
-          .map((content) => content.text)
-          .join('');
+        const suggestionText = suggestionResponse.choices[0].message.content;
 
         finalSuggestions =
           suggestionText
@@ -328,6 +359,9 @@ Examples:
 }
 
 Deno.serve(async (req) => {
+  // Reset the per-request OpenRouter failure flag at the start of each request
+  resetOpenRouterFailed();
+
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders });
   }
@@ -417,11 +451,13 @@ Deno.serve(async (req) => {
     conversationId,
     model,
     newMessageId,
+    skipOpenrouter,
   }: {
     messageId: string;
     conversationId: string;
     model: Model;
     newMessageId: string;
+    skipOpenrouter?: boolean;
   } = await req.json();
 
   // Set up cancellation via realtime
@@ -528,6 +564,8 @@ Deno.serve(async (req) => {
     );
   }
 
+  let llmProvider: string | null = null;
+
   try {
     const messageTree = new Tree<Message>(messages);
 
@@ -539,242 +577,249 @@ Deno.serve(async (req) => {
 
     const currentMessageBranch = messageTree.getPath(newMessage.id);
 
-    const messagesToSend = currentMessageBranch.map((message) => {
-      return {
-        id: message.id,
-        role: message.role,
-        content: message.content,
-      };
-    });
-
-    const newMessages: MessageParam[] = (
+    // Build OpenAI-compatible messages from the conversation branch
+    const messagesToSend: OpenAIMessage[] = (
       await Promise.all(
-        messagesToSend.map((message: CoreMessage) => {
-          return message.role === 'user'
-            ? formatCreativeUserMessage(
-                message,
-                supabaseClient,
-                userData.user.id,
-                conversationId,
-              )
-            : formatAssistantMessage(
-                message,
-                supabaseClient,
-                userData.user.id,
-                conversationId,
-              );
+        currentMessageBranch.map(async (message) => {
+          if (message.role === 'user') {
+            // Format user message using the creative-specific formatter
+            const formatted = await (async () => {
+              const parts: Array<
+                | { type: 'text'; text: string }
+                | { type: 'image_url'; image_url: { url: string; detail: string } }
+              > = [];
+
+              if (message.content.text) {
+                parts.push({ type: 'text', text: message.content.text });
+              }
+
+              if (message.content.images?.length) {
+                const imageFiles = message.content.images.map(
+                  (imageId) => `${userData.user.id}/${conversationId}/${imageId}`,
+                );
+                const imageInputs = await getSignedUrls(
+                  supabaseClient,
+                  'images',
+                  imageFiles,
+                );
+
+                if (imageInputs.length > 0) {
+                  parts.push({
+                    type: 'text',
+                    text: `Here are the image(s) with the following ID(s) respectively: ${message.content.images.join(', ')}`,
+                  });
+                  parts.push(
+                    ...imageInputs.map((image) => ({
+                      type: 'image_url' as const,
+                      image_url: { url: image, detail: 'auto' as const },
+                    })),
+                  );
+                } else {
+                  parts.push({
+                    type: 'text',
+                    text: `User uploaded image(s) with the ID(s) ${message.content.images.join(', ')}`,
+                  });
+                }
+              }
+
+              if (message.content.mesh) {
+                const previewSignedUrl = await getSignedUrl(
+                  supabaseClient,
+                  'images',
+                  `${userData.user.id}/${conversationId}/preview-${message.content.mesh.id}`,
+                );
+
+                if (previewSignedUrl) {
+                  parts.push({
+                    type: 'text',
+                    text: `Here is a preview of the mesh with the ID ${message.content.mesh.id}`,
+                  });
+                  parts.push({
+                    type: 'image_url' as const,
+                    image_url: { url: previewSignedUrl, detail: 'auto' as const },
+                  });
+                } else {
+                  parts.push({
+                    type: 'text',
+                    text: `User uploaded mesh with the ID ${message.content.mesh.id}`,
+                  });
+                }
+              }
+
+              return {
+                role: 'user' as const,
+                content: parts.length === 1 && parts[0].type === 'text'
+                  ? parts[0].text
+                  : parts,
+              };
+            })();
+            return formatted;
+          } else {
+            // Format assistant messages (including tool_use/tool_result history)
+            const assistantMessages = await formatCreativeAssistantMessages(
+              message,
+              supabaseClient,
+              userData.user.id,
+              conversationId,
+            );
+            return assistantMessages;
+          }
         }),
       )
     ).flat();
 
-    const anthropic = new Anthropic({
-      apiKey: Deno.env.get('ANTHROPIC_API_KEY') ?? '',
-    });
+    // Prepare LLM request
+    const requestBody: LLMRequest = {
+      model,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        ...messagesToSend,
+      ],
+      tools,
+      stream: true,
+      max_tokens: 16000,
+    };
 
-    const stream = await anthropic.messages.create(
-      {
-        model: 'claude-sonnet-4-5-20250929',
-        system: systemPrompt,
-        max_tokens: 16000,
-        messages: newMessages,
-        tools: tools,
-        stream: true,
-      },
-      {
-        signal: abortSignal,
-      },
-    );
+    // Pass through skipOpenrouter flag from the client
+    if (skipOpenrouter) {
+      requestBody.skipOpenrouter = skipOpenrouter;
+    }
+
+    // Use shared LLM client with automatic fallback
+    const { response: llmResponse, provider } = await fetchLLM(requestBody);
+    llmProvider = provider;
 
     // Create a streaming response
     const responseStream = new ReadableStream({
       async start(controller) {
-        let currentToolUse: {
+        let currentToolCall: {
           name: string;
           id: string;
-          input?: string;
+          arguments: string;
         } | null = null;
 
         try {
-          for await (const chunk of stream) {
-            if (abortSignal.aborted) {
-              console.log('aborting');
-              throw new Error('Request cancelled by user');
-            }
+          const reader = llmResponse.body?.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
 
-            if (chunk.type === 'content_block_start') {
-              if (chunk.content_block.type === 'tool_use') {
-                currentToolUse = {
-                  name: chunk.content_block.name,
-                  id: chunk.content_block.id,
-                  input: '',
-                };
-                content = {
-                  ...content,
-                  toolCalls: [
-                    ...(content.toolCalls || []),
-                    {
-                      name: chunk.content_block.name,
-                      id: chunk.content_block.id,
-                      status: 'pending',
-                    },
-                  ],
-                };
+          if (!reader) {
+            throw new Error('No response body');
+          }
 
-                streamMessage(controller, {
-                  ...newMessageData,
-                  content: content,
-                });
-              }
-            } else if (chunk.type === 'content_block_delta') {
-              if (chunk.delta.type === 'text_delta') {
-                content = {
-                  ...content,
-                  text: (content.text || '') + chunk.delta.text,
-                };
-                streamMessage(controller, {
-                  ...newMessageData,
-                  content: content,
-                });
-              } else if (chunk.delta.type === 'input_json_delta') {
-                if (currentToolUse) {
-                  currentToolUse.input += chunk.delta.partial_json;
-                }
-              }
-            } else if (chunk.type === 'content_block_stop') {
-              if (currentToolUse) {
-                if (currentToolUse.name === 'create_mesh') {
-                  debugLog('=== CREATIVE-CHAT: CREATE_MESH TOOL CALLED ===');
-                  debugLog('Creative-chat: create_mesh tool called', {
-                    toolUseId: currentToolUse.id,
-                    model,
-                    conversationId,
-                  });
+          if (abortSignal.aborted) {
+            throw new Error('Request cancelled by user');
+          }
 
-                  let toolInput: {
-                    text?: string;
-                    imageIds?: string[];
-                    meshId?: string;
-                  } = {};
-                  try {
-                    toolInput = currentToolUse.input
-                      ? JSON.parse(currentToolUse.input)
-                      : {};
-                  } catch (error) {
-                    console.error('Error parsing tool input JSON:', error);
-                    content = {
-                      ...content,
-                      toolCalls: content.toolCalls?.map((toolCall) =>
-                        toolCall.id === currentToolUse?.id
-                          ? { ...toolCall, status: 'error' }
-                          : toolCall,
-                      ),
-                    };
-                    streamMessage(controller, {
-                      ...newMessageData,
-                      content: content,
-                    });
-                    continue;
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop() || '';
+
+            for (const line of lines) {
+              if (line.startsWith('data: ')) {
+                const data = line.slice(6);
+                if (data === '[DONE]') continue;
+
+                try {
+                  const chunk = JSON.parse(data);
+
+                  if (chunk.error) {
+                    console.error(`${provider} stream error:`, chunk.error);
+                    throw new Error(
+                      chunk.error.message ||
+                        `${provider} error: ${JSON.stringify(chunk.error)}`,
+                    );
                   }
 
-                  const meshTopology = newMessage?.content?.meshTopology;
-                  const polygonCount = newMessage?.content?.polygonCount;
+                  const delta = chunk.choices?.[0]?.delta;
+                  const finishReason = chunk.choices?.[0]?.finish_reason;
 
-                  const fallbackText =
-                    toolInput.text ?? newMessage?.content?.text;
-                  const fallbackImages =
-                    toolInput.imageIds ?? newMessage?.content?.images;
-
-                  const meshRequestBody = {
-                    conversationId: conversationId,
-                    text: fallbackText,
-                    images: fallbackImages,
-                    mesh: toolInput.meshId,
-                    model: model,
-                    ...(meshTopology && { meshTopology }),
-                    ...(polygonCount && { polygonCount }),
-                  };
-
-                  debugLog('=== CREATIVE-CHAT: CALLING MESH ENDPOINT ===');
-                  debugLog('Creative-chat: Calling mesh endpoint', {
-                    url: `${supabaseHost}/functions/v1/mesh/`,
-                    body: meshRequestBody,
-                    modelInBody: meshRequestBody.model,
-                  });
-
-                  const result = await fetch(
-                    `${supabaseHost}/functions/v1/mesh`,
-                    {
-                      method: 'POST',
-                      headers: {
-                        'Content-Type': 'application/json',
-                        Authorization: req.headers.get('Authorization') ?? '',
-                      },
-                      body: JSON.stringify(meshRequestBody),
-                      signal: abortSignal,
-                    },
-                  );
-
-                  const data = await result.json();
-
-                  debugLog('Creative-chat: Mesh endpoint response', {
-                    status: result.status,
-                    ok: result.ok,
-                    data: data,
-                  });
-
-                  if (!result.ok) {
-                    console.error('Creative-chat: Mesh endpoint failed', {
-                      status: result.status,
-                      error: data.error,
-                      model,
-                      conversationId,
-                    });
-
-                    if (result.status === 402) {
-                      content = {
-                        error: 'insufficient_tokens',
-                      };
-                    } else {
+                  if (delta) {
+                    // Handle text content
+                    if (delta.content) {
                       content = {
                         ...content,
-                        toolCalls: content.toolCalls?.map((toolCall) =>
-                          toolCall.id === currentToolUse?.id
-                            ? { ...toolCall, status: 'error' }
-                            : toolCall,
-                        ),
+                        text: (content.text || '') + delta.content,
                       };
+                      streamMessage(controller, {
+                        ...newMessageData,
+                        content,
+                      });
                     }
-                  } else {
-                    const mesh = { id: data.id, fileType: data.fileType };
+
+                    // Handle tool calls
+                    if (delta.tool_calls) {
+                      for (const toolCallDelta of delta.tool_calls) {
+                        const index = toolCallDelta.index ?? 0;
+
+                        // New tool call starting
+                        if (toolCallDelta.id) {
+                          currentToolCall = {
+                            id: toolCallDelta.id,
+                            name: toolCallDelta.function?.name || '',
+                            arguments: '',
+                          };
+                          content = {
+                            ...content,
+                            toolCalls: [
+                              ...(content.toolCalls || []),
+                              {
+                                name: currentToolCall.name,
+                                id: currentToolCall.id,
+                                status: 'pending',
+                              },
+                            ],
+                          };
+                          streamMessage(controller, {
+                            ...newMessageData,
+                            content,
+                          });
+                        }
+
+                        // Accumulate tool call arguments
+                        if (
+                          toolCallDelta.function?.arguments &&
+                          currentToolCall
+                        ) {
+                          currentToolCall.arguments +=
+                            toolCallDelta.function.arguments;
+                        }
+                      }
+                    }
+                  }
+
+                  // Tool call complete → execute it
+                  if (finishReason === 'tool_calls' && currentToolCall) {
+                    await handleToolCall(currentToolCall);
+                    currentToolCall = null;
+                  }
+
+                  // Message complete → generate suggestions
+                  if (finishReason === 'stop') {
+                    const finalSuggestions = await generateSuggestions(
+                      content,
+                      messages,
+                      abortSignal,
+                    );
                     content = {
                       ...content,
-                      toolCalls:
-                        content.toolCalls?.filter(
-                          (toolCall) => toolCall.id !== currentToolUse?.id,
-                        ) || [],
-                      mesh,
+                      suggestions: finalSuggestions,
                     };
                   }
-                  streamMessage(controller, {
-                    ...newMessageData,
-                    content: content,
-                  });
+                } catch (e) {
+                  if (
+                    e instanceof Error &&
+                    e.message === 'Request cancelled by user'
+                  ) {
+                    throw e;
+                  }
+                  console.error('Error parsing SSE chunk:', e);
                 }
-                currentToolUse = null;
               }
-            } else if (chunk.type === 'message_stop') {
-              // Generate suggestions and create final message
-              const finalSuggestions = await generateSuggestions(
-                content,
-                messages,
-                abortSignal,
-                anthropic,
-              );
-
-              content = {
-                ...content,
-                suggestions: finalSuggestions,
-              };
             }
           }
         } catch (error) {
@@ -835,6 +880,131 @@ Deno.serve(async (req) => {
 
           controller.close();
         }
+
+        async function handleToolCall(toolCall: {
+          id: string;
+          name: string;
+          arguments: string;
+        }) {
+          if (toolCall.name === 'create_mesh') {
+            debugLog('=== CREATIVE-CHAT: CREATE_MESH TOOL CALLED ===');
+            debugLog('Creative-chat: create_mesh tool called', {
+              toolUseId: toolCall.id,
+              model,
+              conversationId,
+            });
+
+            let toolInput: {
+              text?: string;
+              imageIds?: string[];
+              meshId?: string;
+            } = {};
+            try {
+              toolInput = toolCall.arguments
+                ? JSON.parse(toolCall.arguments)
+                : {};
+            } catch (error) {
+              console.error('Error parsing tool input JSON:', error);
+              content = {
+                ...content,
+                toolCalls: content.toolCalls?.map((tc) =>
+                  tc.id === toolCall.id
+                    ? { ...tc, status: 'error' }
+                    : tc,
+                ),
+              };
+              streamMessage(controller, {
+                ...newMessageData,
+                content,
+              });
+              return;
+            }
+
+            const meshTopology = newMessage?.content?.meshTopology;
+            const polygonCount = newMessage?.content?.polygonCount;
+
+            const fallbackText =
+              toolInput.text ?? newMessage?.content?.text;
+            const fallbackImages =
+              toolInput.imageIds ?? newMessage?.content?.images;
+
+            const meshRequestBody = {
+              conversationId: conversationId,
+              text: fallbackText,
+              images: fallbackImages,
+              mesh: toolInput.meshId,
+              model: model,
+              ...(meshTopology && { meshTopology }),
+              ...(polygonCount && { polygonCount }),
+            };
+
+            debugLog('=== CREATIVE-CHAT: CALLING MESH ENDPOINT ===');
+            debugLog('Creative-chat: Calling mesh endpoint', {
+              url: `${supabaseHost}/functions/v1/mesh/`,
+              body: meshRequestBody,
+              modelInBody: meshRequestBody.model,
+            });
+
+            const result = await fetch(
+              `${supabaseHost}/functions/v1/mesh`,
+              {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: req.headers.get('Authorization') ?? '',
+                },
+                body: JSON.stringify(meshRequestBody),
+                signal: abortSignal,
+              },
+            );
+
+            const data = await result.json();
+
+            debugLog('Creative-chat: Mesh endpoint response', {
+              status: result.status,
+              ok: result.ok,
+              data: data,
+            });
+
+            if (!result.ok) {
+              console.error('Creative-chat: Mesh endpoint failed', {
+                status: result.status,
+                error: data.error,
+                model,
+                conversationId,
+              });
+
+              if (result.status === 402) {
+                content = {
+                  error: 'insufficient_tokens',
+                };
+              } else {
+                content = {
+                  ...content,
+                  toolCalls: content.toolCalls?.map((tc) =>
+                    tc.id === toolCall.id
+                      ? { ...tc, status: 'error' }
+                      : tc,
+                  ),
+                };
+              }
+            } else {
+              const mesh = { id: data.id, fileType: data.fileType };
+              content = {
+                ...content,
+                toolCalls:
+                  content.toolCalls?.filter(
+                    (tc) => tc.id !== toolCall.id,
+                  ) || [],
+                mesh,
+              };
+            }
+            streamMessage(controller, {
+              ...newMessageData,
+              content,
+            });
+          }
+        }
       },
     });
 
@@ -843,13 +1013,13 @@ Deno.serve(async (req) => {
         'Content-Type': 'text/plain',
         'Cache-Control': 'no-cache',
         Connection: 'keep-alive',
+        'X-LLM-Provider': provider,
         ...corsHeaders,
       },
     });
   } catch (error) {
     // Handle abort errors specifically
     if (abortSignal.aborted) {
-      // Persist partial content if it has been modified beyond the default empty state
       const hasNonDefaultContent =
         !!content &&
         ((content.text && content.text.length > 0) ||
@@ -888,6 +1058,10 @@ Deno.serve(async (req) => {
           role: 'assistant';
         }>();
 
+    // Use llmProvider if available, otherwise check if OpenRouter failed during this request
+    const effectiveProvider =
+      llmProvider || (isOpenRouterFailed() ? 'fallback' : null);
+
     if (!updatedMessageError) {
       return new Response(
         JSON.stringify({
@@ -897,6 +1071,7 @@ Deno.serve(async (req) => {
           status: 200,
           headers: {
             'Content-Type': 'application/json',
+            ...(effectiveProvider ? { 'X-LLM-Provider': effectiveProvider } : {}),
             ...corsHeaders,
           },
         },
@@ -919,6 +1094,7 @@ Deno.serve(async (req) => {
         status: 500,
         headers: {
           'Content-Type': 'application/json',
+          ...(effectiveProvider ? { 'X-LLM-Provider': effectiveProvider } : {}),
           ...corsHeaders,
         },
       },

@@ -15,8 +15,8 @@ export const useMeshData = ({ id }: { id: string }) => {
         .select('*')
         .eq('id', id)
         .limit(1)
-        .single()
-        .overrideTypes<MeshData>();
+        .maybeSingle()
+        .overrideTypes<MeshData | null>();
 
       if (error) {
         throw error;
@@ -27,7 +27,8 @@ export const useMeshData = ({ id }: { id: string }) => {
     // Poll while pending to ensure UI progresses past 95% as soon as status flips
     refetchInterval: (query) => {
       const current = query.state.data as MeshData | undefined;
-      return current && current.status === 'pending' ? 3000 : false;
+      if (!current) return false;
+      return current.status === 'pending' ? 3000 : false;
     },
   });
 
@@ -36,7 +37,7 @@ export const useMeshData = ({ id }: { id: string }) => {
     enabled:
       !!id &&
       !dataQuery.isLoading &&
-      dataQuery.data &&
+      dataQuery.data != null &&
       dataQuery.data.status === 'success',
     queryFn: async () => {
       const fileExtension = dataQuery.data?.file_type || 'glb';

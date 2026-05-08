@@ -80,7 +80,8 @@ export function ChatSection({
 
   const model =
     conversation.settings?.model ??
-    (conversation.type === 'parametric' ? 'fast' : 'quality');
+    (conversation.type === 'parametric' ? 'anthropic/claude-sonnet-4.6' :
+     conversation.type === 'modify' ? 'anthropic/claude-sonnet-4.6' : 'quality');
 
   const lowPrompts = useMemo(() => {
     return totalTokens > 0 && totalTokens <= 10;

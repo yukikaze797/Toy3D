@@ -11,6 +11,46 @@ import {
 } from '@tanstack/react-query';
 import * as Sentry from '@sentry/react';
 
+// ==================== OpenRouter Fallback Tracking ====================
+// Once OpenRouter fails for a conversation, all subsequent messages
+// in that conversation should bypass OpenRouter and use fallback directly.
+// This Set tracks conversation IDs where OpenRouter has failed.
+// Persisted in sessionStorage so it survives page refreshes (same tab).
+const SESSION_STORAGE_KEY = 'adam_fallback_conversations';
+
+function loadFallbackConversations(): Set<string> {
+  try {
+    const stored = sessionStorage.getItem(SESSION_STORAGE_KEY);
+    if (stored) {
+      const arr: string[] = JSON.parse(stored);
+      return new Set(arr);
+    }
+  } catch (e) {
+    console.warn('[messageService] Failed to load fallback conversations from sessionStorage:', e);
+  }
+  return new Set<string>();
+}
+
+function saveFallbackConversations(conversations: Set<string>): void {
+  try {
+    sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify([...conversations]));
+  } catch (e) {
+    console.warn('[messageService] Failed to save fallback conversations to sessionStorage:', e);
+  }
+}
+
+const fallbackConversations = loadFallbackConversations();
+
+function markConversationFallback(conversationId: string): void {
+  fallbackConversations.add(conversationId);
+  saveFallbackConversations(fallbackConversations);
+  console.log(`[messageService] Conversation ${conversationId} marked for fallback-only (persisted).`);
+}
+
+function shouldSkipOpenrouter(conversationId: string): boolean {
+  return fallbackConversations.has(conversationId);
+}
+
 function messageSentConversationUpdate(
   newMessage: Message,
   conversationId: string,
@@ -44,7 +84,6 @@ function messageInsertedConversationUpdate(
   newMessage: Message,
   conversationId: string,
 ) {
-  // Update the current conversation optimistically
   queryClient.setQueryData(
     ['conversation', conversationId],
     (oldConversation: Conversation) => ({
@@ -53,7 +92,6 @@ function messageInsertedConversationUpdate(
     }),
   );
 
-  // Update messages optimistically
   queryClient.setQueryData(
     ['messages', conversationId],
     (oldMessages: Message[] | undefined) => {
@@ -67,13 +105,11 @@ function messageInsertedConversationUpdate(
     },
   );
 
-  // Update conversations list optimistically instead of invalidating
   queryClient.setQueryData(
     ['conversations'],
     messageSentConversationUpdate(newMessage, conversationId),
   );
 
-  // Also update the recent conversations in sidebar
   queryClient.setQueryData(
     ['conversations', 'recent'],
     messageSentConversationUpdate(newMessage, conversationId),
@@ -161,7 +197,6 @@ export function useCreativeChatMutation({
       const newMessageId = crypto.randomUUID();
       let initialized = false;
 
-      // Start streaming request
       const response = await fetch(
         `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/creative-chat`,
         {
@@ -177,11 +212,24 @@ export function useCreativeChatMutation({
             messageId,
             model,
             newMessageId,
+            skipOpenrouter: shouldSkipOpenrouter(conversationId),
           }),
         },
       );
 
+      // Check X-LLM-Provider header to detect fallback usage
+      // IMPORTANT: Check this BEFORE response.ok, because even failed responses
+      // may carry this header (e.g., fallback partially worked).
+      const llmProvider = response.headers.get('X-LLM-Provider');
+      if (llmProvider === 'fallback') {
+        markConversationFallback(conversationId);
+        console.log(`[messageService] creative-chat used fallback for conversation ${conversationId}`);
+      }
+
       if (!response.ok) {
+        // Mark conversation as fallback on any error so subsequent retries skip OpenRouter
+        markConversationFallback(conversationId);
+        console.log(`[messageService] creative-chat failed (${response.status}), marking conversation ${conversationId} for fallback`);
         throw new Error(
           `Network response was not ok: ${response.status} ${response.statusText}`,
         );
@@ -191,13 +239,14 @@ export function useCreativeChatMutation({
         const data = await response.json();
         if (data.message) {
           return data.message;
+        } else if (data.error) {
+          throw new Error(data.error);
         } else {
           throw new Error('No message received');
         }
       }
 
       async function initialize() {
-        // Cancel any pending queries and update conversation leaf ID
         await queryClient.cancelQueries({
           queryKey: ['conversation', conversationId],
         });
@@ -225,10 +274,8 @@ export function useCreativeChatMutation({
           const { done, value } = await reader.read();
           if (done) break;
 
-          // Append decoded chunk to leftover buffer
           leftover += decoder.decode(value, { stream: true });
 
-          // Split into lines; keep the last partial line in leftover
           const lines = leftover.split('\n');
           leftover = lines.pop() ?? '';
 
@@ -240,7 +287,6 @@ export function useCreativeChatMutation({
 
               finalMessage = data;
 
-              // Update existing streaming message
               queryClient.setQueryData(
                 ['messages', conversationId],
                 (oldMessages: Message[] | undefined) => {
@@ -267,7 +313,6 @@ export function useCreativeChatMutation({
           }
         }
 
-        // Flush decoder and process any remaining buffered content
         const flushRemainder = decoder.decode();
         if (flushRemainder) leftover += flushRemainder;
         const tail = leftover.trim();
@@ -315,27 +360,247 @@ export function useCreativeChatMutation({
       queryClient.invalidateQueries({ queryKey: ['userExtraData'] });
     },
     onError: async (error, { messageId }) => {
+      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+      console.error('[useCreativeChatMutation] Error:', errorMessage, error);
       Sentry.captureException(error, {
         extra: {
           hook: 'useCreativeChatMutation',
           messageId,
           conversationId,
+          errorMessage,
         },
       });
-      // Since abort is handled in the function, we need to handle all other errors here by adding a new message
       try {
         await insertMessageAsync({
           role: 'assistant',
           content: {
-            text: 'An error occurred while processing your request.',
+            text: `Error: ${errorMessage}`,
           },
           parent_message_id: messageId,
           conversation_id: conversationId,
         });
-      } catch (error) {
-        Sentry.captureException(error, {
+      } catch (insertError) {
+        Sentry.captureException(insertError, {
           extra: {
             hook: 'useCreativeChatMutation insertMessageAsync',
+            messageId,
+            conversationId,
+          },
+        });
+      }
+    },
+  });
+}
+
+export function useModifyChatMutation({
+  conversationId,
+}: {
+  conversationId: string;
+}) {
+  const queryClient = useQueryClient();
+  const { mutateAsync: insertMessageAsync } = useInsertMessageMutation();
+
+  return useMutation({
+    mutationKey: ['modify-chat', conversationId],
+    mutationFn: async ({
+      model,
+      messageId,
+      conversationId,
+    }: {
+      model: Model;
+      messageId: string;
+      conversationId: string;
+    }) => {
+      const newMessageId = crypto.randomUUID();
+      let initialized = false;
+
+      const response = await fetch(
+        `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/modify-chat`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${
+              (await supabase.auth.getSession()).data.session?.access_token
+            }`,
+          },
+          body: JSON.stringify({
+            conversationId,
+            messageId,
+            model,
+            newMessageId,
+            skipOpenrouter: shouldSkipOpenrouter(conversationId),
+          }),
+        },
+      );
+
+      // Check X-LLM-Provider header to detect fallback usage
+      // IMPORTANT: Check this BEFORE response.ok, because even failed responses
+      // may carry this header (e.g., fallback partially worked).
+      const llmProvider = response.headers.get('X-LLM-Provider');
+      if (llmProvider === 'fallback') {
+        markConversationFallback(conversationId);
+        console.log(`[messageService] modify-chat used fallback for conversation ${conversationId}`);
+      }
+
+      if (!response.ok) {
+        // Mark conversation as fallback on any error so subsequent retries skip OpenRouter
+        markConversationFallback(conversationId);
+        console.log(`[messageService] modify-chat failed (${response.status}), marking conversation ${conversationId} for fallback`);
+        throw new Error(
+          `Network response was not ok: ${response.status} ${response.statusText}`,
+        );
+      }
+
+      if (response.headers.get('Content-Type')?.includes('application/json')) {
+        const data = await response.json();
+        if (data.message) {
+          return data.message;
+        } else if (data.error) {
+          throw new Error(data.error);
+        } else {
+          throw new Error('No message received');
+        }
+      }
+
+      async function initialize() {
+        await queryClient.cancelQueries({
+          queryKey: ['conversation', conversationId],
+        });
+        queryClient.setQueryData(
+          ['conversation', conversationId],
+          (oldConversation: Conversation) => ({
+            ...oldConversation,
+            current_message_leaf_id: newMessageId,
+          }),
+        );
+      }
+
+      const reader = response.body?.getReader();
+      if (!reader) {
+        throw new Error('No reader available');
+      }
+
+      const decoder = new TextDecoder();
+      let leftover = '';
+
+      let finalMessage: Message | null = null;
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+
+          leftover += decoder.decode(value, { stream: true });
+
+          const lines = leftover.split('\n');
+          leftover = lines.pop() ?? '';
+
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line) continue;
+            try {
+              const data: Message = JSON.parse(line);
+
+              finalMessage = data;
+
+              queryClient.setQueryData(
+                ['messages', conversationId],
+                (oldMessages: Message[] | undefined) => {
+                  if (!oldMessages || oldMessages.length === 0) {
+                    return [data];
+                  }
+                  if (oldMessages.find((msg) => msg.id === data.id)) {
+                    return oldMessages.map((msg) =>
+                      msg.id === data.id ? data : msg,
+                    );
+                  } else {
+                    return [...oldMessages, data];
+                  }
+                },
+              );
+
+              if (!initialized) {
+                await initialize();
+                initialized = true;
+              }
+            } catch (parseError) {
+              console.error('Error parsing streaming data:', parseError);
+            }
+          }
+        }
+
+        const flushRemainder = decoder.decode();
+        if (flushRemainder) leftover += flushRemainder;
+        const tail = leftover.trim();
+        if (tail) {
+          try {
+            const data: Message = JSON.parse(tail);
+            finalMessage = data;
+            queryClient.setQueryData(
+              ['messages', conversationId],
+              (oldMessages: Message[] | undefined) => {
+                if (!oldMessages || oldMessages.length === 0) {
+                  return [data];
+                }
+                if (oldMessages.find((msg) => msg.id === data.id)) {
+                  return oldMessages.map((msg) =>
+                    msg.id === data.id ? data : msg,
+                  );
+                } else {
+                  return [...oldMessages, data];
+                }
+              },
+            );
+          } catch (parseError) {
+            console.error('Error parsing final streaming data:', parseError);
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
+
+      if (!finalMessage) {
+        throw new Error('No final message received');
+      }
+
+      return finalMessage;
+    },
+    onSuccess: (newMessage) => {
+      messageInsertedConversationUpdate(
+        queryClient,
+        newMessage,
+        conversationId,
+      );
+    },
+    onSettled: () => {
+      queryClient.invalidateQueries({ queryKey: ['userExtraData'] });
+    },
+    onError: async (error, { messageId }) => {
+      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+      console.error('[useModifyChatMutation] Error:', errorMessage, error);
+      Sentry.captureException(error, {
+        extra: {
+          hook: 'useModifyChatMutation',
+          messageId,
+          conversationId,
+          errorMessage,
+        },
+      });
+      try {
+        await insertMessageAsync({
+          role: 'assistant',
+          content: {
+            model,
+            text: `Error: ${errorMessage}`,
+          },
+          parent_message_id: messageId,
+          conversation_id: conversationId,
+        });
+      } catch (insertError) {
+        Sentry.captureException(insertError, {
+          extra: {
+            hook: 'useModifyChatMutation insertMessageAsync',
             messageId,
             conversationId,
           },
@@ -367,7 +632,6 @@ export function useParametricChatMutation({
       const newMessageId = crypto.randomUUID();
       let initialized = false;
 
-      // Start streaming request
       const response = await fetch(
         `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/parametric-chat`,
         {
@@ -383,11 +647,24 @@ export function useParametricChatMutation({
             messageId,
             model,
             newMessageId,
+            skipOpenrouter: shouldSkipOpenrouter(conversationId),
           }),
         },
       );
 
+      // Check X-LLM-Provider header to detect fallback usage
+      // IMPORTANT: Check this BEFORE response.ok, because even failed responses
+      // may carry this header (e.g., fallback partially worked).
+      const llmProvider = response.headers.get('X-LLM-Provider');
+      if (llmProvider === 'fallback') {
+        markConversationFallback(conversationId);
+        console.log(`[messageService] parametric-chat used fallback for conversation ${conversationId}`);
+      }
+
       if (!response.ok) {
+        // Mark conversation as fallback on any error so subsequent retries skip OpenRouter
+        markConversationFallback(conversationId);
+        console.log(`[messageService] parametric-chat failed (${response.status}), marking conversation ${conversationId} for fallback`);
         throw new Error(
           `Network response was not ok: ${response.status} ${response.statusText}`,
         );
@@ -397,13 +674,14 @@ export function useParametricChatMutation({
         const data = await response.json();
         if (data.message) {
           return data.message;
+        } else if (data.error) {
+          throw new Error(data.error);
         } else {
           throw new Error('No message received');
         }
       }
 
       async function initialize() {
-        // Cancel any pending queries and update conversation leaf ID
         await queryClient.cancelQueries({
           queryKey: ['conversation', conversationId],
         });
@@ -431,10 +709,8 @@ export function useParametricChatMutation({
           const { done, value } = await reader.read();
           if (done) break;
 
-          // Append decoded chunk to leftover buffer
           leftover += decoder.decode(value, { stream: true });
 
-          // Split into lines; keep the last partial line in leftover
           const lines = leftover.split('\n');
           leftover = lines.pop() ?? '';
 
@@ -446,7 +722,6 @@ export function useParametricChatMutation({
 
               finalMessage = data;
 
-              // Update existing streaming message
               queryClient.setQueryData(
                 ['messages', conversationId],
                 (oldMessages: Message[] | undefined) => {
@@ -473,7 +748,6 @@ export function useParametricChatMutation({
           }
         }
 
-        // Flush decoder and process any remaining buffered content
         const flushRemainder = decoder.decode();
         if (flushRemainder) leftover += flushRemainder;
         const tail = leftover.trim();
@@ -521,11 +795,14 @@ export function useParametricChatMutation({
       queryClient.invalidateQueries({ queryKey: ['userExtraData'] });
     },
     onError: async (error, { messageId }) => {
+      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+      console.error('[useParametricChatMutation] Error:', errorMessage, error);
       Sentry.captureException(error, {
         extra: {
           hook: 'useParametricChatMutation',
           messageId,
           conversationId,
+          errorMessage,
         },
       });
       try {
@@ -533,13 +810,13 @@ export function useParametricChatMutation({
           role: 'assistant',
           content: {
             model,
-            text: 'An error occurred while processing your request.',
+            text: `Error: ${errorMessage}`,
           },
           parent_message_id: messageId,
           conversation_id: conversationId,
         });
-      } catch (error) {
-        Sentry.captureException(error, {
+      } catch (insertError) {
+        Sentry.captureException(insertError, {
           extra: {
             hook: 'useParametricChatMutation insertMessageAsync',
             messageId,
@@ -564,6 +841,10 @@ export function useSendContentMutation({
     conversationId: conversation.id,
   });
 
+  const { mutateAsync: sendToModifyChat } = useModifyChatMutation({
+    conversationId: conversation.id,
+  });
+
   const { mutateAsync: sendToParametricChat } = useParametricChatMutation({
     conversationId: conversation.id,
   });
@@ -571,13 +852,10 @@ export function useSendContentMutation({
   return useMutation({
     mutationKey: ['send-content', conversation.id],
     mutationFn: async (content: Content) => {
-      // Handle image uploads and create message
       const databaseOperations = [];
 
       if (content.images && content.images.length > 0) {
-        // Create database entries for images and move them to conversation folder
         const imageOperations = content.images.map(async (imageId) => {
-          // Create the image record in the database
           const { error: imageError } = await supabase.from('images').upsert(
             {
               id: imageId,
@@ -594,7 +872,9 @@ export function useSendContentMutation({
             },
           );
 
-          if (imageError) throw imageError;
+          if (imageError) {
+            console.error('Failed to upsert image record:', imageError);
+          }
         });
         databaseOperations.push(...imageOperations);
       }
@@ -619,13 +899,18 @@ export function useSendContentMutation({
             },
           )
           .then(({ error: meshError }) => {
-            if (meshError) throw meshError;
+            if (meshError) {
+              console.error('Failed to upsert mesh record:', meshError);
+            }
           });
 
         databaseOperations.push(meshOperation);
       }
 
-      await Promise.all(databaseOperations);
+      // Non-blocking: don't throw on DB errors, just log them.
+      // The conversation may not exist yet at this point (lazy creation),
+      // and we don't want to block the AI call for a record-keeping failure.
+      await Promise.allSettled(databaseOperations);
 
       const userMessage = await insertMessageAsync({
         role: 'user',
@@ -640,15 +925,15 @@ export function useSendContentMutation({
           messageId: userMessage.id,
           conversationId: conversation.id,
         });
-      }else if(conversation.type === 'modify'){
-        await sendToParametricChat({
-          model: content.model ?? conversation.settings?.model ?? 'fast',
+      } else if (conversation.type === 'modify') {
+        await sendToModifyChat({
+          model: content.model ?? conversation.settings?.model ?? 'anthropic/claude-sonnet-4.6',
           messageId: userMessage.id,
           conversationId: conversation.id,
         });
       } else {
         await sendToParametricChat({
-          model: content.model ?? conversation.settings?.model ?? 'fast',
+          model: content.model ?? conversation.settings?.model ?? 'anthropic/claude-sonnet-4.6',
           messageId: userMessage.id,
           conversationId: conversation.id,
         });
@@ -665,7 +950,6 @@ export function useUpdateMessageOptimisticMutation() {
       const { data: updatedMessage, error: messageError } = await supabase
         .from('messages')
         .update({
-          // only content and rating get updated
           content: message.content,
           rating: message.rating,
         })
@@ -725,6 +1009,10 @@ export function useEditMessageMutation({
     conversationId: conversation.id,
   });
 
+  const { mutateAsync: sendToModifyChat } = useModifyChatMutation({
+    conversationId: conversation.id,
+  });
+
   const { mutateAsync: sendToParametricChat } = useParametricChatMutation({
     conversationId: conversation.id,
   });
@@ -745,9 +1033,15 @@ export function useEditMessageMutation({
           messageId: userMessage.id,
           conversationId: conversation.id,
         });
+      } else if (conversation.type === 'modify') {
+        sendToModifyChat({
+          model: conversation.settings?.model ?? 'anthropic/claude-sonnet-4.6',
+          messageId: userMessage.id,
+          conversationId: conversation.id,
+        });
       } else {
         sendToParametricChat({
-          model: conversation.settings?.model ?? 'fast',
+          model: conversation.settings?.model ?? 'anthropic/claude-sonnet-4.6',
           messageId: userMessage.id,
           conversationId: conversation.id,
         });
@@ -780,6 +1074,10 @@ export function useRetryMessageMutation({
     conversationId: conversation.id,
   });
 
+  const { mutateAsync: sendToModifyChat } = useModifyChatMutation({
+    conversationId: conversation.id,
+  });
+
   const { mutateAsync: sendToParametricChat } = useParametricChatMutation({
     conversationId: conversation.id,
   });
@@ -804,6 +1102,12 @@ export function useRetryMessageMutation({
 
       if (conversation.type === 'creative') {
         sendToCreativeChat({
+          model: model,
+          messageId: id,
+          conversationId: conversation.id,
+        });
+      } else if (conversation.type === 'modify') {
+        sendToModifyChat({
           model: model,
           messageId: id,
           conversationId: conversation.id,
@@ -900,7 +1204,6 @@ export function useUpscaleMutation({
       meshId: string;
       parentMessageId: string | null;
     }) => {
-      // Immediately navigate to parent message to show loading state
       if (parentMessageId && updateConversationAsync) {
         await updateConversationAsync({
           ...conversation,
@@ -995,7 +1298,6 @@ export function useUpscaleMutation({
         }
       }
 
-      // Process remaining data
       const tail = leftover.trim();
       if (tail) {
         try {

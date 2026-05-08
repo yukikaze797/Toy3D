@@ -29,6 +29,7 @@ logger = logging.getLogger("reco-server")
 
 # ---- 引入 Pipeline（所有业务逻辑在 pipeline.py 中）----
 from utils.pipeline import run_analysis, run_slice, run_render
+from utils.openscad_compile import compile_openscad
 
 # ==================== FastAPI 应用 ====================
 
@@ -70,6 +71,13 @@ class RenderRequest(BaseModel):
     directions: List[str] = ["front", "back", "left", "right", "top", "bottom"]
     color_hex: str = "#00A6FF"
     mesh_id: Optional[str] = None
+
+
+class OpenSCADCompileRequest(BaseModel):
+    """OpenSCAD 编译+验证请求"""
+    code: str
+    directions: List[str] = ["front", "back", "left", "right", "top", "bottom"]
+    color_hex: str = "#00A6FF"
 
 # ==================== API 端点 ====================
 
@@ -139,6 +147,98 @@ async def render_stl(request: RenderRequest):
         color_hex=request.color_hex,
     )
     return result
+
+
+@app.get("/slices/{project_name}")
+async def list_slice_files(project_name: str):
+    """
+    列出指定项目的切片 SVG 文件列表（供 AI 读取切片数据）
+    遍历 output/{project_name}/ 目录，按轴分组返回每个 SVG 的内容。
+    """
+    output_root = os.path.join(os.path.dirname(__file__), "output", project_name)
+    logger.info(f"📂 Listing slices for {project_name} at {output_root}")
+
+    if not os.path.isdir(output_root):
+        return {"success": False, "error": f"Project '{project_name}' not found", "groups": {}}
+
+    groups = {}
+    for axis in ["X-axis", "Y-axis", "Z-axis"]:
+        axis_dir = os.path.join(output_root, axis)
+        if not os.path.isdir(axis_dir):
+            continue
+        svg_files = sorted(
+            [f for f in os.listdir(axis_dir) if f.endswith(".svg")],
+            key=lambda x: x  # 按文件名排序（内含高度信息）
+        )
+        slices = []
+        for svg_name in svg_files:
+            svg_path = os.path.join(axis_dir, svg_name)
+            try:
+                with open(svg_path, "r", encoding="utf-8") as f:
+                    svg_content = f.read()
+                # 从文件名提取高度（例如 "base_z_1.00mm.svg" → 1.00）
+                height_mm = None
+                parts = svg_name.replace(".svg", "").split("_")
+                for part in parts:
+                    if "mm" in part:
+                        try:
+                            height_mm = float(part.replace("mm", ""))
+                        except:
+                            pass
+                slices.append({
+                    "filename": svg_name,
+                    "height_mm": height_mm,
+                    "svg_content": svg_content,
+                })
+            except Exception as e:
+                logger.warning(f"⚠️ Failed to read {svg_path}: {e}")
+
+        if slices:
+            groups[axis] = slices
+
+    return {"success": True, "project_name": project_name, "groups": groups}
+
+
+@app.post("/openscad/compile")
+async def openscad_compile(request: OpenSCADCompileRequest):
+    """
+    编译 OpenSCAD 代码 → STL → 六视图渲染，一次完成。
+    
+    这个端点是 Modify 模式闭环验证的核心：
+    LLM 生成 OpenSCAD 代码 → 后端编译 → 六视图 PNG → 返给 LLM 做视觉检查
+    """
+    logger.info(f"📥 OpenSCAD compile request ({len(request.code)} chars)")
+
+    # Step 1: 编译
+    compile_result = compile_openscad(request.code)
+
+    if not compile_result["success"]:
+        return {
+            "success": False,
+            "compilation": compile_result,
+            "render_images": [],
+            "error": compile_result["error"],
+        }
+
+    # Step 2: 渲染六视图（复用 run_render）
+    render_result = run_render(
+        stl_base64=compile_result["stl_base64"],
+        mesh_id="openscad_compile",
+        directions=request.directions,
+        color_hex=request.color_hex,
+    )
+
+    return {
+        "success": render_result["success"],
+        "compilation": {
+            "success": True,
+            "stl_base64": compile_result["stl_base64"],
+            "stderr_log": compile_result["stderr_log"],
+            "stdout_log": compile_result["stdout_log"],
+        },
+        "render_images": render_result.get("images", []),
+        "error": render_result.get("error"),
+    }
 
 
 # ==================== 启动入口 ====================

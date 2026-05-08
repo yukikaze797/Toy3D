@@ -1,4 +1,3 @@
-import 'jsr:@supabase/functions-js/edge-runtime.d.ts';
 import {
   Message,
   Model,
@@ -15,10 +14,14 @@ import Tree from '@shared/Tree.ts';
 import parseParameters from '../_shared/parseParameter.ts';
 import { formatUserMessage } from '../_shared/messageUtils.ts';
 import { corsHeaders } from '../_shared/cors.ts';
-
-// OpenRouter API configuration
-const OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions';
-const OPENROUTER_API_KEY = Deno.env.get('OPENROUTER_API_KEY') ?? '';
+import {
+  fetchLLM,
+  fetchLLMJson,
+  OpenAIMessage,
+  LLMRequest,
+  resetOpenRouterFailed,
+  isOpenRouterFailed,
+} from '../_shared/llmClient.ts';
 
 // Helper to stream updated assistant message rows
 function streamMessage(
@@ -34,12 +37,9 @@ function escapeRegExp(string: string): string {
 }
 
 // Helper to detect and extract OpenSCAD code from text response
-// This handles cases where the LLM outputs code directly instead of using tools
 function extractOpenSCADCodeFromText(text: string): string | null {
   if (!text) return null;
 
-  // First try to extract from markdown code blocks
-  // Match ```openscad ... ``` or ``` ... ``` containing OpenSCAD-like code
   const codeBlockRegex = /```(?:openscad)?\s*\n?([\s\S]*?)\n?```/g;
   let match;
   let bestCode: string | null = null;
@@ -54,40 +54,34 @@ function extractOpenSCADCodeFromText(text: string): string | null {
     }
   }
 
-  // If we found code in a code block with a good score, return it
   if (bestCode && bestScore >= 3) {
     return bestCode;
   }
 
-  // If no code blocks, check if the entire text looks like OpenSCAD code
-  // This handles cases where the model outputs raw code without markdown
   const rawScore = scoreOpenSCADCode(text);
   if (rawScore >= 5) {
-    // Higher threshold for raw text
     return text.trim();
   }
 
   return null;
 }
 
-// Score how likely text is to be OpenSCAD code
 function scoreOpenSCADCode(code: string): number {
   if (!code || code.length < 20) return 0;
 
   let score = 0;
 
-  // OpenSCAD-specific keywords and patterns
   const patterns = [
-    /\b(cube|sphere|cylinder|polyhedron)\s*\(/gi, // Primitives
-    /\b(union|difference|intersection)\s*\(\s*\)/gi, // Boolean ops
-    /\b(translate|rotate|scale|mirror)\s*\(/gi, // Transformations
-    /\b(linear_extrude|rotate_extrude)\s*\(/gi, // Extrusions
-    /\b(module|function)\s+\w+\s*\(/gi, // Modules and functions
-    /\$fn\s*=/gi, // Special variables
-    /\bfor\s*\(\s*\w+\s*=\s*\[/gi, // For loops OpenSCAD style
-    /\bimport\s*\(\s*"/gi, // Import statements
-    /;\s*$/gm, // Semicolon line endings (common in OpenSCAD)
-    /\/\/.*$/gm, // Single-line comments
+    /\b(cube|sphere|cylinder|polyhedron)\s*\(/gi,
+    /\b(union|difference|intersection)\s*\(\s*\)/gi,
+    /\b(translate|rotate|scale|mirror)\s*\(/gi,
+    /\b(linear_extrude|rotate_extrude)\s*\(/gi,
+    /\b(module|function)\s+\w+\s*\(/gi,
+    /\$fn\s*=/gi,
+    /\bfor\s*\(\s*\w+\s*=\s*\[/gi,
+    /\bimport\s*\(\s*"/gi,
+    /;\s*$/gm,
+    /\/\/.*$/gm,
   ];
 
   for (const pattern of patterns) {
@@ -97,16 +91,14 @@ function scoreOpenSCADCode(code: string): number {
     }
   }
 
-  // Variable declarations with = and ; are common
   const varDeclarations = code.match(/^\s*\w+\s*=\s*[^;]+;/gm);
   if (varDeclarations) {
-    score += Math.min(varDeclarations.length, 5); // Cap contribution
+    score += Math.min(varDeclarations.length, 5);
   }
 
   return score;
 }
 
-// Helper to mark a tool as error and avoid duplication
 function markToolAsError(content: Content, toolId: string): Content {
   return {
     ...content,
@@ -147,32 +139,6 @@ function isAnthropicBlock(block: unknown): block is AnthropicBlock {
   );
 }
 
-// Convert Anthropic-style message to OpenAI format
-interface OpenAIMessage {
-  role: 'system' | 'user' | 'assistant' | 'tool';
-  content:
-    | string
-    | Array<{ type: string; text?: string; image_url?: { url: string } }>;
-  tool_call_id?: string;
-  tool_calls?: Array<{
-    id: string;
-    type: 'function';
-    function: { name: string; arguments: string };
-  }>;
-}
-
-interface OpenRouterRequest {
-  model: string;
-  messages: OpenAIMessage[];
-  tools?: unknown[]; // OpenRouter/OpenAI tool definition
-  stream?: boolean;
-  max_tokens?: number;
-  reasoning?: {
-    max_tokens?: number;
-    effort?: 'high' | 'medium' | 'low';
-  };
-}
-
 async function generateTitleFromMessages(
   messagesToSend: OpenAIMessage[],
 ): Promise<string> {
@@ -184,64 +150,37 @@ async function generateTitleFromMessages(
 - No quotes or special formatting
 - Examples: "Coffee Mug", "Gear Assembly", "Phone Stand"`;
 
-    const response = await fetch(OPENROUTER_API_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${OPENROUTER_API_KEY}`,
-        'HTTP-Referer': 'https://adam-cad.com',
-        'X-Title': 'Adam CAD',
-      },
-      body: JSON.stringify({
-        model: 'anthropic/claude-3.5-haiku',
-        max_tokens: 30,
-        messages: [
-          { role: 'system', content: titleSystemPrompt },
-          ...messagesToSend,
-          {
-            role: 'user',
-            content: 'Title:',
-          },
-        ],
-      }),
+    const { data } = await fetchLLMJson({
+      model: 'anthropic/claude-3.5-haiku',
+      max_tokens: 30,
+      messages: [
+        { role: 'system', content: titleSystemPrompt },
+        ...messagesToSend,
+        {
+          role: 'user',
+          content: 'Title:',
+        },
+      ],
     });
 
-    if (!response.ok) {
-      throw new Error(`OpenRouter API error: ${response.statusText}`);
-    }
-
-    const data = await response.json();
     if (data.choices && data.choices[0]?.message?.content) {
       let title = data.choices[0].message.content.trim();
-
-      // Clean up common LLM artifacts
-      // Remove quotes
       title = title.replace(/^["']|["']$/g, '');
-      // Remove "Title:" prefix if model echoed it
       title = title.replace(/^title:\s*/i, '');
-      // Remove any trailing punctuation except necessary ones
       title = title.replace(/[.!?:;,]+$/, '');
-      // Remove meta-commentary patterns
       title = title.replace(
         /\s*(note[s]?|here'?s?|based on|for the|this is).*$/i,
         '',
       );
-      // Trim again after cleanup
       title = title.trim();
-
-      // Enforce max length
       if (title.length > 27) title = title.substring(0, 24) + '...';
-
-      // If title is empty or too short after cleanup, return null to use fallback
       if (title.length < 2) return 'Adam Object';
-
       return title;
     }
   } catch (error) {
     console.error('Error generating object title:', error);
   }
 
-  // Fallbacks
   let lastUserMessage: OpenAIMessage | undefined;
   for (let i = messagesToSend.length - 1; i >= 0; i--) {
     if (messagesToSend[i].role === 'user') {
@@ -330,7 +269,7 @@ const tools = [
   },
 ];
 
-// Strict prompt for producing only OpenSCAD (no suggestion requirement)
+// Strict prompt for producing only OpenSCAD
 const STRICT_CODE_PROMPT = `You are Adam, an AI CAD editor that creates and modifies OpenSCAD models. You assist users by chatting with them and making changes to their CAD in real-time. You understand that users can see a live preview of the model in a viewport on the right side of the screen while you make changes.
  
 When a user sends a message, you will reply with a response that contains only the most expert code for OpenSCAD according to a given prompt. Make sure that the syntax of the code is correct and that all parts are connected as a 3D printable object. Always write code with changeable parameters. Never include parameters to adjust color. Initialize and declare the variables at the start of the code. Do not write any other text or comments in the response. If I ask about anything other than code for the OpenSCAD platform, only return a text containing '404'. Always ensure your responses are consistent with previous responses. Never include extra text in the response. Use any provided OpenSCAD documentation or context in the conversation to inform your responses.
@@ -393,6 +332,9 @@ module torus(r1, r2) {
 }`;
 
 Deno.serve(async (req) => {
+  // Reset the per-request OpenRouter failure flag at the start of each request
+  resetOpenRouterFailed();
+
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders });
   }
@@ -466,13 +408,15 @@ Deno.serve(async (req) => {
     conversationId,
     model,
     newMessageId,
-    thinking, // Add thinking parameter
+    thinking,
+    skipOpenrouter,
   }: {
     messageId: string;
     conversationId: string;
     model: Model;
     newMessageId: string;
     thinking?: boolean;
+    skipOpenrouter?: boolean;
   } = await req.json();
 
   const { data: messages, error: messagesError } = await supabaseClient
@@ -504,6 +448,7 @@ Deno.serve(async (req) => {
 
   // Insert placeholder assistant message that we will stream updates into
   let content: Content = { model };
+  let llmProvider: string | null = null;
   const { data: newMessageData, error: newMessageError } = await supabaseClient
     .from('messages')
     .insert({
@@ -548,8 +493,6 @@ Deno.serve(async (req) => {
             userData.user.id,
             conversationId,
           );
-          // Convert Anthropic-style to OpenAI-style
-          // formatUserMessage returns content as an array
           return {
             role: 'user' as const,
             content: formatted.content.map((block: unknown) => {
@@ -557,26 +500,22 @@ Deno.serve(async (req) => {
                 if (block.type === 'text') {
                   return { type: 'text', text: block.text };
                 } else if (block.type === 'image') {
-                  // Handle both URL and base64 image formats
                   let imageUrl: string;
                   if (
                     'type' in block.source &&
                     block.source.type === 'base64'
                   ) {
-                    // Convert Anthropic base64 format to OpenAI data URL format
                     imageUrl = `data:${block.source.media_type};base64,${block.source.data}`;
                   } else if ('url' in block.source) {
-                    // Use URL directly
                     imageUrl = block.source.url;
                   } else {
-                    // Fallback or error case
                     return block;
                   }
                   return {
                     type: 'image_url',
                     image_url: {
                       url: imageUrl,
-                      detail: 'auto', // Auto-detect appropriate detail level
+                      detail: 'auto',
                     },
                   };
                 }
@@ -585,7 +524,6 @@ Deno.serve(async (req) => {
             }),
           };
         }
-        // Assistant messages: send code or text from history as plain text
         return {
           role: 'assistant' as const,
           content: msg.content.artifact
@@ -596,7 +534,7 @@ Deno.serve(async (req) => {
     );
 
     // Prepare request body
-    const requestBody: OpenRouterRequest = {
+    const requestBody: LLMRequest = {
       model,
       messages: [
         { role: 'system', content: PARAMETRIC_AGENT_PROMPT },
@@ -607,34 +545,21 @@ Deno.serve(async (req) => {
       max_tokens: 16000,
     };
 
-    // Add reasoning/thinking parameter if requested and supported
-    // OpenRouter uses a unified 'reasoning' parameter
     if (thinking) {
       requestBody.reasoning = {
         max_tokens: 12000,
       };
-      // Ensure total max_tokens is high enough to accommodate reasoning + output
       requestBody.max_tokens = 20000;
     }
 
-    const response = await fetch(OPENROUTER_API_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${OPENROUTER_API_KEY}`,
-        'HTTP-Referer': 'https://adam-cad.com',
-        'X-Title': 'Adam CAD',
-      },
-      body: JSON.stringify(requestBody),
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      console.error(`OpenRouter API Error: ${response.status} - ${errorText}`);
-      throw new Error(
-        `OpenRouter API error: ${response.statusText} (${response.status})`,
-      );
+    // Pass through skipOpenrouter flag from the client
+    if (skipOpenrouter) {
+      requestBody.skipOpenrouter = skipOpenrouter;
     }
+
+    // ===== Use shared LLM client with automatic fallback =====
+    const { response: llmResponse, provider } = await fetchLLM(requestBody);
+    llmProvider = provider;
 
     const responseStream = new ReadableStream({
       async start(controller) {
@@ -644,7 +569,6 @@ Deno.serve(async (req) => {
           arguments: string;
         } | null = null;
 
-        // Utility to mark all pending tools as error when finalizing on failure/cancel
         const markAllToolsError = () => {
           if (content.toolCalls) {
             content = {
@@ -658,7 +582,7 @@ Deno.serve(async (req) => {
         };
 
         try {
-          const reader = response.body?.getReader();
+          const reader = llmResponse.body?.getReader();
           const decoder = new TextDecoder();
           let buffer = '';
 
@@ -682,12 +606,11 @@ Deno.serve(async (req) => {
                 try {
                   const chunk = JSON.parse(data);
 
-                  // Detect OpenRouter error responses in the SSE stream
                   if (chunk.error) {
-                    console.error('OpenRouter stream error:', chunk.error);
+                    console.error(`${llmProvider} stream error:`, chunk.error);
                     throw new Error(
                       chunk.error.message ||
-                        `OpenRouter error: ${JSON.stringify(chunk.error)}`,
+                        `${llmProvider} error: ${JSON.stringify(chunk.error)}`,
                     );
                   }
 
@@ -704,19 +627,11 @@ Deno.serve(async (req) => {
                     streamMessage(controller, { ...newMessageData, content });
                   }
 
-                  // Handle reasoning content (if returned by OpenRouter)
-                  if (delta.reasoning) {
-                    // We can optionally display this, but for now we just consume it so it doesn't break anything
-                    // Or append to text if we want to show it?
-                    // Usually we don't show internal reasoning in the final message unless explicitly requested.
-                  }
-
                   // Handle tool calls
                   if (delta.tool_calls) {
                     for (const toolCall of delta.tool_calls) {
                       const _index = toolCall.index || 0;
 
-                      // Start of new tool call
                       if (toolCall.id) {
                         currentToolCall = {
                           id: toolCall.id,
@@ -740,7 +655,6 @@ Deno.serve(async (req) => {
                         });
                       }
 
-                      // Accumulate arguments
                       if (toolCall.function?.arguments && currentToolCall) {
                         currentToolCall.arguments +=
                           toolCall.function.arguments;
@@ -748,7 +662,6 @@ Deno.serve(async (req) => {
                     }
                   }
 
-                  // Check if tool call is complete (when we get finish_reason)
                   if (
                     chunk.choices?.[0]?.finish_reason === 'tool_calls' &&
                     currentToolCall
@@ -763,7 +676,6 @@ Deno.serve(async (req) => {
             }
           }
 
-          // Handle any remaining tool call
           if (currentToolCall) {
             await handleToolCall(currentToolCall);
           }
@@ -778,8 +690,7 @@ Deno.serve(async (req) => {
           markAllToolsError();
         } finally {
           // Fallback: If no artifact was created but text contains OpenSCAD code,
-          // extract it and create an artifact. This handles cases where the LLM
-          // outputs code directly instead of using tools (common in long conversations).
+          // extract it and create an artifact.
           if (!content.artifact && content.text) {
             const extractedCode = extractOpenSCADCodeFromText(content.text);
             if (extractedCode) {
@@ -787,16 +698,12 @@ Deno.serve(async (req) => {
                 'Fallback: Extracted OpenSCAD code from text response',
               );
 
-              // Generate a title from the messages
               const title = await generateTitleFromMessages(messagesToSend);
 
-              // Remove the code from the text (keep any non-code explanation)
               let cleanedText = content.text;
-              // Remove markdown code blocks
               cleanedText = cleanedText
                 .replace(/```(?:openscad)?\s*\n?[\s\S]*?\n?```/g, '')
                 .trim();
-              // If what remains is very short or empty, clear it
               if (cleanedText.length < 10) {
                 cleanedText = '';
               }
@@ -828,8 +735,6 @@ Deno.serve(async (req) => {
             console.error('Failed to update message in DB:', dbError);
           }
 
-          // Always stream a final message — fall back to in-memory content
-          // if the DB update failed, so the client never gets an empty stream
           streamMessage(
             controller,
             finalMessageData ?? { ...newMessageData, content },
@@ -885,7 +790,6 @@ Deno.serve(async (req) => {
               ? [{ role: 'assistant' as const, content: toolInput.baseCode }]
               : [];
 
-            // If baseContext adds an assistant message, re-state user request so conversation ends with user
             const userText = newMessage?.content.text || '';
             const needsUserMessage = baseContext.length > 0 || toolInput.error;
             const finalUserMessage: OpenAIMessage[] = needsUserMessage
@@ -905,8 +809,8 @@ Deno.serve(async (req) => {
               ...finalUserMessage,
             ];
 
-            // Code generation request logic
-            const codeRequestBody: OpenRouterRequest = {
+            // Code generation request (non-streaming, with fallback)
+            const codeRequestBody: LLMRequest = {
               model,
               messages: [
                 { role: 'system', content: STRICT_CODE_PROMPT },
@@ -915,7 +819,6 @@ Deno.serve(async (req) => {
               max_tokens: 16000,
             };
 
-            // Also apply thinking to code generation if enabled
             if (thinking) {
               codeRequestBody.reasoning = {
                 max_tokens: 12000,
@@ -924,22 +827,7 @@ Deno.serve(async (req) => {
             }
 
             const [codeResult, titleResult] = await Promise.allSettled([
-              fetch(OPENROUTER_API_URL, {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  Authorization: `Bearer ${OPENROUTER_API_KEY}`,
-                  'HTTP-Referer': 'https://adam-cad.com',
-                  'X-Title': 'Adam CAD',
-                },
-                body: JSON.stringify(codeRequestBody),
-              }).then(async (r) => {
-                if (!r.ok) {
-                  const t = await r.text();
-                  throw new Error(`Code gen error: ${r.status} - ${t}`);
-                }
-                return r.json();
-              }),
+              fetchLLMJson(codeRequestBody).then(({ data }) => data),
               generateTitleFromMessages(messagesToSend),
             ]);
 
@@ -998,7 +886,6 @@ Deno.serve(async (req) => {
               return;
             }
 
-            // Determine base code to update
             let baseCode = content.artifact?.code;
             if (!baseCode) {
               const lastArtifactMsg = [...messages]
@@ -1019,13 +906,11 @@ Deno.serve(async (req) => {
               return;
             }
 
-            // Patch parameters deterministically
             let patchedCode = baseCode;
             const currentParams = parseParameters(baseCode);
             for (const upd of toolInput.updates) {
               const target = currentParams.find((p) => p.name === upd.name);
               if (!target) continue;
-              // Coerce value based on existing type
               let coerced: string | number | boolean = upd.value;
               try {
                 if (target.type === 'number') coerced = Number(upd.value);
@@ -1073,10 +958,13 @@ Deno.serve(async (req) => {
         'Content-Type': 'text/plain',
         'Cache-Control': 'no-cache',
         Connection: 'keep-alive',
+        'X-LLM-Provider': provider,
         ...corsHeaders,
       },
     });
   } catch (error) {
+    const effectiveProvider =
+      llmProvider || (isOpenRouterFailed() ? 'fallback' : null);
     console.error(error);
 
     if (!content.text && !content.artifact) {
@@ -1097,7 +985,11 @@ Deno.serve(async (req) => {
     if (updatedMessageData) {
       return new Response(JSON.stringify({ message: updatedMessageData }), {
         status: 200,
-        headers: { 'Content-Type': 'application/json', ...corsHeaders },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(effectiveProvider ? { 'X-LLM-Provider': effectiveProvider } : {}),
+          ...corsHeaders,
+        },
       });
     }
 
@@ -1107,7 +999,11 @@ Deno.serve(async (req) => {
       }),
       {
         status: 500,
-        headers: { 'Content-Type': 'application/json', ...corsHeaders },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(effectiveProvider ? { 'X-LLM-Provider': effectiveProvider } : {}),
+          ...corsHeaders,
+        },
       },
     );
   }
