@@ -704,6 +704,63 @@ Deno.serve(async (req) => {
             }
           }
 
+          // 🟢 Deep fallback: 即使外层 agent 没有返回代码（fallback 时 tools 被剥离），
+          // 也尝试直接用 STRICT_MODIFY_CODE_PROMPT 生成 OpenSCAD 代码
+          if (!content.artifact) {
+            console.log('[modify-chat] 🟡 No artifact yet, trying direct code generation (deep fallback)');
+            
+            // 从 messagesToSend 找到最新的用户文本请求
+            const userTextMessages = messagesToSend
+              .filter(m => m.role === 'user')
+              .map(m => typeof m.content === 'string' ? m.content : '')
+              .filter(Boolean);
+            const lastUserRequest = userTextMessages[userTextMessages.length - 1];
+            
+            if (lastUserRequest) {
+              try {
+                const fallbackCodeBody: LLMRequest = {
+                  model,
+                  messages: [
+                    { role: 'system', content: STRICT_MODIFY_CODE_PROMPT },
+                    // 只发送用户消息给代码生成模型，保持上下文简洁
+                    ...messagesToSend.filter(m => m.role === 'user'),
+                  ],
+                  max_tokens: 16000,
+                };
+                if (thinking) {
+                  fallbackCodeBody.reasoning = { max_tokens: 12000 };
+                  fallbackCodeBody.max_tokens = 20000;
+                }
+
+                const { data: codeData } = await fetchLLMJson(fallbackCodeBody);
+                let code = codeData.choices?.[0]?.message?.content?.trim() || '';
+
+                if (code) {
+                  const codeBlockRegex = /^```(?:openscad)?\n?([\s\S]*?)\n?```$/;
+                  const match = code.match(codeBlockRegex);
+                  if (match) code = match[1].trim();
+
+                  const title = await generateTitleFromMessages(messagesToSend);
+                  console.log('[modify-chat] 🟢 Deep fallback generated code successfully');
+                  content = {
+                    ...content,
+                    // 保留原有 text（外层 agent 的回复），但添加 artifact
+                    artifact: {
+                      title,
+                      version: 'v1',
+                      code,
+                      parameters: parseParameters(code),
+                    },
+                  };
+                }
+              } catch (deepFallbackError) {
+                console.error('[modify-chat] 🔴 Deep fallback code generation failed:', deepFallbackError);
+              }
+            } else {
+              console.log('[modify-chat] 🟡 No user text message found for deep fallback');
+            }
+          }
+
           let finalMessageData: Message | null = null;
           try {
             const { data } = await supabaseClient

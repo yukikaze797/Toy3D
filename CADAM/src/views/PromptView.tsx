@@ -34,16 +34,23 @@ export function PromptView() {
   const typeRef = useRef<'parametric' | 'creative' | 'modify'>('parametric');
 
   const [model, setModel] = useState<Model>('google/gemini-3.1-pro-preview');
+  const modelRef = useRef<Model>('google/gemini-3.1-pro-preview');
+  useEffect(() => {
+    modelRef.current = model;
+  }, [model]);
 
   const handleTypeChange = (newType: 'parametric' | 'creative'| 'modify') => {
     setType(newType);
     typeRef.current = newType; // 立即同步给 ref
     if (newType === 'creative') {
       setModel('quality');
+      modelRef.current = 'quality'; // 同步更新 ref，避免闭包陷阱
     } else if (newType === 'modify') {
       setModel('google/gemini-3.1-pro-preview');
+      modelRef.current = 'google/gemini-3.1-pro-preview';
     } else {
       setModel('google/gemini-3.1-pro-preview');
+      modelRef.current = 'google/gemini-3.1-pro-preview';
     }
   };
 
@@ -100,13 +107,16 @@ export function PromptView() {
 
   const { mutate: handleGenerate } = useMutation({
     mutationFn: async (content: Content) => {
-      // 🟢 核心：根据 content.mesh 决定 type，完全不依赖外部 state/ref
+      // 🟢 完全基于 content 对象判断，不依赖任何外部 ref/state
       const effectiveType = content.mesh ? 'modify' : typeRef.current;
-      console.log('🔍 [handleGenerate] creating conversation with type:', effectiveType, 'hasMesh:', !!content.mesh);
+      // 🟢 使用 content.model 而非 modelRef.current，因为 content 是由 TextAreaChat.handleSubmit
+      //    直接构建的，已包含正确的 model（有 mesh 时固定为 'google/gemini-3.1-pro-preview'）
+      const currentModel = content.model ?? modelRef.current;
+      console.log('🔍 [handleGenerate] content.model:', content.model, 'effectiveType:', effectiveType, 'hasMesh:', !!content.mesh);
 
       posthog.capture('new_conversation', {
         type: effectiveType,
-        model_name: model,
+        model_name: currentModel,
         text: (content.text ?? '').trim().slice(0, 100),
         image_count: content.images?.length ?? 0,
         mesh_count: content.mesh ? 1 : 0,
@@ -114,6 +124,7 @@ export function PromptView() {
       });
 
       // Create conversation in database with effectiveType
+      console.log('🟢 [handleGenerate] inserting conversation type:', effectiveType, 'model:', currentModel);
       const { data: conversation, error: conversationError } = await supabase
         .from('conversations')
         .insert([
@@ -122,7 +133,7 @@ export function PromptView() {
             user_id: user?.id ?? '',
             title: 'New Conversation',
             type: effectiveType,
-            settings: { model: model },
+            settings: { model: currentModel },
           },
         ])
         .select()
@@ -194,7 +205,7 @@ export function PromptView() {
 
       // 3. 根据 effectiveType 调用对应的 chat 函数（可能较慢的 API 调用）
       const chatOptions = {
-        model: model,
+        model: currentModel,
         messageId: userMessage.id,
         conversationId: newConversationId,
       };
