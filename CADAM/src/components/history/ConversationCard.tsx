@@ -104,7 +104,11 @@ export function ConversationCard({
               </span>
             </div>
             <div className="flex items-center gap-2">
-              {conversation.type === 'parametric' ? (
+              {conversation.type === 'modify' ? (
+                <div className="rounded-full bg-[#00FF8824] px-2 py-1 text-xs font-normal text-[#38FFB6]">
+                  Modify
+                </div>
+              ) : conversation.type === 'parametric' ? (
                 <div className="rounded-full bg-[#0061FF24] px-2 py-1 text-xs font-normal text-[#6183FF]">
                   Parametric
                 </div>

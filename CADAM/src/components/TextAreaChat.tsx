@@ -510,13 +510,26 @@ function TextAreaChat({ onSubmit, onFocus, isLoading = false, placeholder = 'Wha
     else if (hasInvalidImages) toast({ title: 'Invalid image format', description: 'Some images were invalid.' });
     else if (hasInvalidItems) toast({ title: 'Invalid file format', description: 'Some files were not valid formats.' });
 
-    // 🟢 处理 mesh 文件
+    // 🟢 统一检测 STL → 设置 modify 相关状态（覆盖所有入口：拖放/按钮）
+    const hasSTL = filteredMeshes.some(m => m.name.toLowerCase().endsWith('.stl'));
+    let stlTempId: string | undefined;
+    if (hasSTL) {
+      stlTempId = crypto.randomUUID();
+      pendingMeshRef.current = { id: stlTempId, fileType: 'stl' };
+      onTypeChange?.('modify');
+      setStlUploadInitiated(true);
+    }
+
+    // 🟢 处理 mesh 文件（统一使用 pendingMeshRef 的 ID，保证 handleSubmit 的 type 判断一致）
     filteredMeshes.forEach(async (file) => {
-      const tempId = crypto.randomUUID();
       const fileType = getMeshFileType(file.name);
+      // 如果 pendingMeshRef 已存在（STL），复用其 ID，否则生成新 ID
+      const tempId = pendingMeshRef.current?.id ?? crypto.randomUUID();
+      if (!pendingMeshRef.current) {
+        pendingMeshRef.current = { id: tempId, fileType };
+      }
 
       // 🟢 立即同步设置 pendingMeshRef，保证 handleSubmit 即使立刻被调用也能拿到 mesh
-      pendingMeshRef.current = { id: tempId, fileType };
       setMesh({ id: tempId, isUploading: true, source: 'upload', fileType });
 
       try {
@@ -589,38 +602,21 @@ function TextAreaChat({ onSubmit, onFocus, isLoading = false, placeholder = 'Wha
     setIsDragHover(false);
   };
 
+  // 🟢 通用文件上传：addItems 内部已统一处理 STL 检测和状态设置
   const handleItemsChange = (event: ChangeEvent<HTMLInputElement>) => {
     const selectedFiles = event.target.files;
     if (selectedFiles && selectedFiles.length > 0) {
-      const hasSTL = Array.from(selectedFiles).some(
-        f => f.name.toLowerCase().endsWith('.stl')
-      );
-      if (hasSTL) {
-        // 🟢 检测到 STL → 立即设置 pendingMeshRef + 通知父组件切换模式
-        const tempId = crypto.randomUUID();
-        pendingMeshRef.current = { id: tempId, fileType: 'stl' };
-        onTypeChange?.('modify');
-        setStlUploadInitiated(true); // Set the flag if STL detected via general file input
-        console.log('[handleItemsChange] STL detected, setStlUploadInitiated to true.');
-      }
       addItems(selectedFiles);
     }
     if (selectedFiles) (event.target as HTMLInputElement).value = '';
   };
 
-  // 🟢 STL 上传处理：切换到 modify 模式，同步设置 pendingMeshRef
+  // 🟢 STL 专用上传按钮：addItems 内部已统一处理 STL 检测和状态设置
   const handleSTLFileChange = (event: ChangeEvent<HTMLInputElement>) => {
     const selectedFiles = event.target.files;
     if (selectedFiles && selectedFiles.length > 0) {
       const stlFiles = Array.from(selectedFiles).filter(file => file.name.toLowerCase().endsWith('.stl'));
       if (stlFiles.length > 0) {
-        // 🟢 立即生成 tempId 并设置 pendingMeshRef，不等 addItems
-        const tempId = crypto.randomUUID();
-        pendingMeshRef.current = { id: tempId, fileType: 'stl' };
-        // 通知父组件切换到 modify 模式
-        onTypeChange?.('modify');
-        setStlUploadInitiated(true); // Set the flag to indicate STL upload intent
-        console.log('handleSTLFileChange: STL detected, setStlUploadInitiated to true.');
         addItems(stlFiles as unknown as FileList);
       } else {
         toast({ title: 'Invalid file type', description: 'Please select an STL file', variant: 'destructive' });

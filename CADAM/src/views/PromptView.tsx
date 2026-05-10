@@ -195,7 +195,11 @@ export function PromptView() {
         conversation_id: newConversationId,
       });
 
-      // 2. 🚀 立即导航到编辑器页面，不等慢速 API 返回
+      // 2. 🚀 预先填充 React Query 缓存，让 EditorView 立即拿到正确的 conversation 数据
+      //    避免 EditorView 及其子组件（如 useMeshData）因缓存缺失而使用默认值（user_id/id 为空）
+      queryClient.setQueryData(['conversation', conversation.id], conversation);
+      
+      // 3. 🚀 立即导航到编辑器页面，不等慢速 API 返回
       //    通过 location state 传递 mesh 信息，让 EditorView 能初始化 3D 预览
       const navigationState = content.mesh ? {
         meshId: content.mesh.id,

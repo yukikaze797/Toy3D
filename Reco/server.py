@@ -78,6 +78,7 @@ class OpenSCADCompileRequest(BaseModel):
     code: str
     directions: List[str] = ["front", "back", "left", "right", "top", "bottom"]
     color_hex: str = "#00A6FF"
+    stl_base64: Optional[str] = None
 
 # ==================== API 端点 ====================
 
@@ -209,8 +210,11 @@ async def openscad_compile(request: OpenSCADCompileRequest):
     """
     logger.info(f"📥 OpenSCAD compile request ({len(request.code)} chars)")
 
-    # Step 1: 编译
-    compile_result = compile_openscad(request.code)
+    # Step 1: 编译（如有原始 STL 数据，传入以支持 import 语句）
+    compile_result = compile_openscad(
+        request.code,
+        stl_base64=request.stl_base64,
+    )
 
     if not compile_result["success"]:
         return {

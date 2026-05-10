@@ -18,9 +18,15 @@ import {
   compileOpenSCAD,
   getSliceSVGs,
   extractOpenSCADCode,
+  hasImportStatement,
+  downloadSTLBase64,
+  saveCompileResult,
+  loadCompileResult,
+  cachedResultToRenderImages,
   OpenSCADCompileResponse,
   RenderImage,
   SlicesResponse,
+  CachedCompileResult,
 } from '@/services/modifyOpenSCADService';
 
 export interface VerificationResult {
@@ -129,7 +135,39 @@ export function useModifyOpenSCAD(
       }
       processedMessagesRef.current.add(messageId);
 
-      // 标记开始编译
+      // ===== 🟢 优先从 DB/Storage 缓存恢复编译结果 =====
+      // 通过 loadCompileResult 读取 compile_results 表 + 下载六视图 PNG
+      // 如果命中缓存，直接恢复 VerificationResult，跳过编译
+      const cached = await loadCompileResult(messageId, message.conversation_id);
+      if (cached) {
+        console.log(`📦 [ModifyOpenSCAD] Restored from cache for ${messageId.slice(0, 8)}`);
+        if (cached.status === 'success') {
+          const renderImages = cachedResultToRenderImages(cached);
+          updateVerification(messageId, {
+            messageId,
+            status: 'success',
+            renderImages,
+            response: {
+              success: true,
+              compilation: {
+                success: true,
+                stl_base64: cached.stl_base64 ?? undefined,
+              },
+              render_images: renderImages,
+            },
+          });
+        } else {
+          updateVerification(messageId, {
+            messageId,
+            status: 'error',
+            renderImages: [],
+            error: cached.error ?? 'Compilation failed (cached)',
+          });
+        }
+        return; // 跳过编译流程
+      }
+
+      // 标记开始编译（仅当缓存未命中时）
       setIsCompiling(true);
       updateVerification(messageId, {
         messageId,
@@ -138,13 +176,41 @@ export function useModifyOpenSCAD(
       });
 
       try {
-        // Step 1: 编译 OpenSCAD + 六视图渲染
+        // Step 1: 检查是否需要发送原始 STL（代码中有 import 语句时）
+        let stlBase64: string | undefined;
+        if (hasImportStatement(code)) {
+          console.log(
+            `🔵 [ModifyOpenSCAD] Code has import() statements, downloading original STL...`,
+          );
+          const meshId = message.content.mesh?.id;
+          const conversationId = message.conversation_id;
+          if (meshId && conversationId) {
+            const stl = await downloadSTLBase64(meshId, conversationId);
+            if (stl) {
+              stlBase64 = stl;
+              console.log(
+                `🟢 [ModifyOpenSCAD] Got STL base64 (${(stlBase64.length * 3/4 / 1024).toFixed(1)}KB) for OpenSCAD import`,
+              );
+            } else {
+              console.warn(
+                `🔴 [ModifyOpenSCAD] Could not download STL, import() will likely fail`,
+              );
+            }
+          } else {
+            console.warn(
+              `🔴 [ModifyOpenSCAD] Missing meshId or conversationId, cannot download STL`,
+            );
+          }
+        }
+
+        // Step 2: 编译 OpenSCAD + 六视图渲染
         console.log(
           `🔨 [ModifyOpenSCAD] Compiling code (${code.length} chars)...`,
         );
 
         const response = await compileOpenSCAD(code, {
           colorHex: '#00A6FF',
+          stlBase64,  // 如果代码中有 import，带上原始 STL
         });
 
         if (response.success) {
@@ -152,7 +218,13 @@ export function useModifyOpenSCAD(
             `✅ [ModifyOpenSCAD] Compile + render success: ${response.render_images.length} views`,
           );
 
-          // Step 2: 尝试获取原始模型的切片 SVG（用于参考）
+          // Step 2.5: 🟢 编译成功 → 保存结果到 DB + Storage（持久化缓存）
+          // 未来再次进入此对话或点击重试时，loadCompileResult 会直接返回缓存数据
+          saveCompileResult(messageId, message.conversation_id, response)
+            .then(() => console.log(`📦 [ModifyOpenSCAD] Saved compile result to cache`))
+            .catch((err) => console.warn(`⚠️ [ModifyOpenSCAD] Failed to save cache:`, err));
+
+          // Step 3: 尝试获取原始模型的切片 SVG（用于参考）
           let originalSlices: SlicesResponse | undefined;
           try {
             const projectName = getProjectName(message);
@@ -176,6 +248,10 @@ export function useModifyOpenSCAD(
           console.warn(
             `🔴 [ModifyOpenSCAD] Compile failed: ${response.error?.slice(0, 200)}`,
           );
+          // 即使失败也保存（记录失败状态，避免后续重复尝试）
+          saveCompileResult(messageId, message.conversation_id, response)
+            .catch((err) => console.warn(`⚠️ [ModifyOpenSCAD] Failed to save error cache:`, err));
+
           updateVerification(messageId, {
             messageId,
             status: 'error',

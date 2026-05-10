@@ -97,7 +97,7 @@ export function DebugAnalysisPanel({
           {!isRunning && (data || (openscadVerifications && openscadVerifications.size > 0)) && (
             <>
               {/* Images tab: only depth images (filter out mono) */}
-              {activeTab === 'images' && (
+              {activeTab === 'images' && data && (
                 <div className="p-4 space-y-4">
                   {data.images?.filter(img => img.type === 'depth').map((img, i) => (
                     <div key={i} className="space-y-1">
@@ -122,7 +122,7 @@ export function DebugAnalysisPanel({
               )}
 
               {/* Holes tab */}
-              {activeTab === 'holes' && (
+              {activeTab === 'holes' && data && (
                 <div className="p-4 space-y-3">
                   {data.summary && (
                     <div className="grid grid-cols-2 gap-2 mb-4">
@@ -174,7 +174,7 @@ export function DebugAnalysisPanel({
               )}
 
               {/* Mesh info tab */}
-              {activeTab === 'mesh' && data.mesh_info && (
+              {activeTab === 'mesh' && data && data.mesh_info && (
                 <div className="p-4 space-y-3">
                   <div className="grid grid-cols-2 gap-2">
                     <div className="bg-[#0a0a0a] rounded-lg p-3 border border-[#333]">

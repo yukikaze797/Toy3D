@@ -1,6 +1,7 @@
 import { CoreMessage } from '@shared/types.ts';
 import { SupabaseClient } from './supabaseClient.ts';
 import { ContentBlockParam } from 'npm:@anthropic-ai/sdk/resources/messages';
+import { isOpenRouterFailed, isFallbackConfigured } from './llmClient.ts';
 
 /**
  * Reformats a Supabase signed URL to use the correct host (local ngrok or production)

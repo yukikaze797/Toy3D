@@ -14,6 +14,7 @@ import {
 } from '@/services/messageService';
 import { analyzeAssemblyFeatures, AnalysisResult } from '@/services/modifyChatService';
 import { useModifyOpenSCAD } from '@/hooks/useModifyOpenSCAD';
+import { saveAnalysisResult, loadAnalysisResult } from '@/services/modifyOpenSCADService';
 import { useAuth } from '@/contexts/AuthContext';
 import { useMeshFiles } from '@/contexts/MeshFilesContext';
 import Tree from '@shared/Tree';
@@ -112,12 +113,20 @@ export function ModifyEditorView() {
       });
       setAnalysisData(result);
       console.log('🔬 Reco analysis result:', result);
+
+      // 🟢 分析完成后保存到 DB（缓存），下次进入对话不再重新切片
+      if (result.success && lastMessage?.content.mesh?.id) {
+        const meshId = lastMessage.content.mesh.id;
+        saveAnalysisResult(meshId, conversation.id, result as unknown as Record<string, unknown>)
+          .then(() => console.log(`📦 [ModifyEditorView] Saved analysis result to cache for mesh ${meshId.slice(0, 8)}`))
+          .catch((err) => console.warn(`⚠️ [ModifyEditorView] Failed to save analysis:`, err));
+      }
     } catch (err) {
       console.error('❌ Reco analysis failed:', err);
     } finally {
       setIsAnalysisRunning(false);
     }
-  }, [conversation.id, loadSTLFromMeshFiles]);
+  }, [conversation.id, loadSTLFromMeshFiles, lastMessage]);
 
   const currentProcessingMessageRef = useRef<string | null>(null);
 
@@ -204,6 +213,29 @@ export function ModifyEditorView() {
     [sendMessageMutation, conversation.id, conversation.settings?.model],
   );
 
+  // ===== 🟢 从 DB 缓存恢复分析结果（避免重新切片） =====
+  // 当进入已有对话时，所有消息已从数据库加载
+  // 找到第一条含 mesh 的用户消息，尝试恢复分析缓存
+  useEffect(() => {
+    if (analysisData !== null) return;  // 已有数据则跳过
+    
+    const meshMessage = messages.find(
+      (m) => m.role === 'user' && m.content.mesh?.id
+    );
+    if (!meshMessage?.content.mesh?.id) return;
+    
+    const meshId = meshMessage.content.mesh.id;
+    
+    loadAnalysisResult(meshId)
+      .then((cached) => {
+        if (cached) {
+          console.log(`📦 [ModifyEditorView] Restored analysis from cache for mesh ${meshId.slice(0, 8)}`);
+          setAnalysisData(cached.result as unknown as AnalysisResult);
+        }
+      })
+      .catch((err) => console.warn(`⚠️ [ModifyEditorView] Failed to load analysis cache:`, err));
+  }, [messages, analysisData]);
+
   // 当用户发送了包含 STL 的消息后，自动触发 Reco 分析
   // 注意：不能依赖 lastMessage.content.mesh.file（存入数据库后 File 对象丢失）
   // 必须从 MeshFilesContext 获取实际文件
@@ -216,16 +248,25 @@ export function ModifyEditorView() {
     const stlEntry = getLatestSTLFile();
     if (!stlEntry) return;
     
-    const file = new File([stlEntry.blob], stlEntry.name, { type: 'application/sla' });
-    analysisMeshFileRef.current = file;
-    console.log(`🟢 Auto-triggering Reco analysis for ${stlEntry.name}`);
-    
-    // 延迟一小段时间再触发，确保消息完全保存
-    const timer = setTimeout(() => {
-      handleRunAnalysis();
-    }, 1500);
-    
-    return () => clearTimeout(timer);
+    // 🟢 先检查 DB 是否已有该 mesh 的分析缓存（避免重复切片）
+    const meshId = lastMessage.content.mesh.id;
+    loadAnalysisResult(meshId).then((cached) => {
+      if (cached) {
+        console.log(`📦 [ModifyEditorView] Analysis cache hit for mesh ${meshId.slice(0, 8)}, skipping slice`);
+        setAnalysisData(cached.result as unknown as AnalysisResult);
+        return; // 跳过分析
+      }
+      
+      // 缓存未命中 → 正常执行分析
+      const file = new File([stlEntry.blob], stlEntry.name, { type: 'application/sla' });
+      analysisMeshFileRef.current = file;
+      console.log(`🟢 Auto-triggering Reco analysis for ${stlEntry.name}`);
+      
+      // 延迟一小段时间再触发，确保消息完全保存
+      const timer = setTimeout(async () => {
+        await handleRunAnalysis();
+      }, 1500);
+    });
   }, [lastMessage, handleRunAnalysis, getLatestSTLFile]);
 
   return (

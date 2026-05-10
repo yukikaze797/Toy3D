@@ -303,7 +303,7 @@ export function getBackupModel({
 }: {
   message: Message;
   parentMessage?: Message;
-  type: 'parametric' | 'creative';
+  type: 'parametric' | 'creative' | 'modify';
 }): Model {
   if (message.content.model) {
     return message.content.model;
@@ -311,7 +311,7 @@ export function getBackupModel({
   if (parentMessage?.content.model) {
     return parentMessage.content.model;
   }
-  if (type === 'parametric') {
+  if (type === 'parametric' || type === 'modify') {
     return 'anthropic/claude-sonnet-4.6';
   } else {
     return 'quality';

@@ -656,8 +656,9 @@ function RetryModelSelector({
   const { conversation } = useConversation();
 
   // Get the appropriate model list based on conversation type and content
+  // Modify mode uses parametric models (OpenSCAD code generation models)
   const models =
-    conversation.type === 'parametric' ? PARAMETRIC_MODELS : CREATIVE_MODELS;
+    conversation.type === 'creative' ? CREATIVE_MODELS : PARAMETRIC_MODELS;
 
   const selectedModelConfig =
     models.find(
