@@ -17,6 +17,7 @@ logger = logging.getLogger("reco-openscad")
 def compile_openscad(
     code: str,
     libraries_dir: Optional[str] = None,
+    stl_base64: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     编译 OpenSCAD 代码，返回 STL base64 及编译日志。
@@ -24,6 +25,9 @@ def compile_openscad(
     Args:
         code: OpenSCAD 源代码字符串
         libraries_dir: OpenSCAD 库目录（BOSL/BOSL2 等），如 None 则尝试自动推测
+        stl_base64: 可选。原始模型的 STL base64 数据。
+            如果 OpenSCAD 代码中有 import("model.stl") 语句，需要传入此参数，
+            以便在编译前将原始 STL 写入工作目录。
 
     Returns:
         dict: {
@@ -58,9 +62,22 @@ def compile_openscad(
         scad_path = os.path.join(tmpdir, "input.scad")
         stl_path = os.path.join(tmpdir, "output.stl")
 
-        # 写源码
+        # 写入源码
         with open(scad_path, "w", encoding="utf-8") as f:
             f.write(code)
+
+        # 如果传入了原始 STL 数据，写入临时目录
+        # 这样如果 OpenSCAD 代码中有 import("model.stl") 语句，可以找到文件
+        if stl_base64:
+            try:
+                stl_bytes = base64.b64decode(stl_base64)
+                # 把原始 STL 写为 model.stl（最常见的 import 文件名）
+                model_stl_path = os.path.join(tmpdir, "model.stl")
+                with open(model_stl_path, "wb") as f:
+                    f.write(stl_bytes)
+                logger.info(f"📦 Written original STL to {model_stl_path} ({len(stl_bytes)} bytes)")
+            except Exception as e:
+                logger.warning(f"⚠️ Failed to write original STL: {e}")
 
         # 构造命令
         cmd = ["openscad", "-q"]
