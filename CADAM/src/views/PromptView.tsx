@@ -1,5 +1,5 @@
 import { useNavigate, Link, useOutletContext } from 'react-router-dom';
-import { LogIn } from 'lucide-react';
+import { LogIn, Eye } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/contexts/AuthContext';
@@ -32,6 +32,8 @@ export function PromptView() {
 
   const [type, setType] = useState<'parametric' | 'creative'| 'modify'>('parametric');
   const typeRef = useRef<'parametric' | 'creative' | 'modify'>('parametric');
+  const [previewMode, setPreviewMode] = useState(false);
+  const previewModeRef = useRef(false);
 
   const [model, setModel] = useState<Model>('google/gemini-3.1-pro-preview');
   const modelRef = useRef<Model>('google/gemini-3.1-pro-preview');
@@ -107,6 +109,12 @@ export function PromptView() {
 
   const { mutate: handleGenerate } = useMutation({
     mutationFn: async (content: Content) => {
+      // 🟢 Preview mode: skip DB calls, navigate directly to preview page
+      if (previewModeRef.current && content.mesh) {
+        navigate('/preview');
+        return { conversationId: '', content };
+      }
+
       // 🟢 完全基于 content 对象判断，不依赖任何外部 ref/state
       const effectiveType = content.mesh ? 'modify' : typeRef.current;
       // 🟢 使用 content.model 而非 modelRef.current，因为 content 是由 TextAreaChat.handleSubmit
@@ -307,6 +315,24 @@ export function PromptView() {
           </div>
           <div className="flex w-full flex-col items-center">
             <div className="w-full max-w-3xl space-y-4 pb-12">
+              <div className="flex items-center justify-end gap-2 mb-2">
+                <button
+                  onClick={() => {
+                    const newVal = !previewMode;
+                    setPreviewMode(newVal);
+                    previewModeRef.current = newVal;
+                  }}
+                  className={cn(
+                    'flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-all duration-200',
+                    previewMode
+                      ? 'bg-adam-blue/20 text-adam-blue border border-adam-blue/40'
+                      : 'bg-adam-neutral-800 text-adam-text-secondary border border-adam-neutral-700 hover:border-adam-neutral-500'
+                  )}
+                >
+                  <Eye className="h-3.5 w-3.5" />
+                  {previewMode ? 'Preview Mode Active' : 'Preview Mode'}
+                </button>
+              </div>
               <SelectedItemsContext.Provider value={{ images, setImages, mesh, setMesh }}>
                 <TextAreaChat
                   onSubmit={handleGenerate}

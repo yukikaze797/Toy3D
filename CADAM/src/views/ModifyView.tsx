@@ -202,25 +202,28 @@ export default function ModifyView({
             />
           </Panel>
 
-          <PanelResizeHandle className="resize-handle group relative" />
+          {/* Debug Analysis Panel - only show when analysis data is available */}
+          {(analysisData !== null || (openscadVerifications && openscadVerifications.size > 0)) && (
+            <>
+              <PanelResizeHandle className="resize-handle group relative" />
+              <Panel
+                defaultSize={20}
+                minSize={15}
+                maxSize={30}
+                id="debug-analysis-panel"
+                order={2}
+              >
+                <DebugAnalysisPanel
+                  data={analysisData}
+                  isRunning={isAnalysisRunning}
+                  onAnalyze={onRunAnalysis}
+                  openscadVerifications={openscadVerifications}
+                  isOpenSCADCompiling={isOpenSCADCompiling}
+                />
+              </Panel>
+            </>
+          )}
           
-          {/* Debug Analysis Panel (between preview and parameters) */}
-          <Panel
-            defaultSize={20}
-            minSize={15}
-            maxSize={30}
-            id="debug-analysis-panel"
-            order={2}
-          >
-            <DebugAnalysisPanel
-              data={analysisData}
-              isRunning={isAnalysisRunning}
-              onAnalyze={onRunAnalysis}
-              openscadVerifications={openscadVerifications}
-              isOpenSCADCompiling={isOpenSCADCompiling}
-            />
-          </Panel>
-
           <PanelResizeHandle className="resize-handle group relative" />
           
           <Panel

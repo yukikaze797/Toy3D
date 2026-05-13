@@ -25,6 +25,7 @@ import { UpdatePasswordView } from './views/UpdatePasswordView.tsx';
 import { TermsOfServiceView } from './views/TermsOfServiceView.tsx';
 import EmailConfirmation from './views/EmailConfirmation.tsx';
 import { PromptView } from './views/PromptView.tsx';
+import PreviewModifyEditorView from './views/PreviewModifyEditorView.tsx';
 import { SubscriptionView } from './views/SubscriptionView.tsx';
 import { HistoryView } from './views/HistoryView.tsx';
 import { AuthGuard } from './components/auth/AuthGuard.tsx';
@@ -82,6 +83,11 @@ const router = sentryCreateBrowserRouter(
             {
               path: '/',
               element: <PromptView />,
+              errorElement: <ErrorView />,
+            },
+            {
+              path: '/preview',
+              element: <PreviewModifyEditorView />,
               errorElement: <ErrorView />,
             },
             {
